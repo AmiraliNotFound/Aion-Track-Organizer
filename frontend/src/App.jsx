@@ -380,6 +380,7 @@ export default function App() {
       const data = await res.json();
       
       if (res.ok && data.success) {
+        setSelectedFile(file);
         setOriginalMeta({ ...file.tags });
         setProposedMeta(data.metadata);
         setShowDiffModal(true);
