@@ -229,18 +229,26 @@ def identify_track(req: IdentifyRequest):
 
         # Step 4: Text-Search Fallback if Fingerprint failed
         if not found_via_fingerprint:
-            # Search queries
-            search_query = ""
+            search_results = []
+            
+            # Try structured search first (avoids matching completely wrong artists)
             if existing_tags.get("artist") and existing_tags.get("title"):
-                search_query = f"{existing_tags['artist']} {existing_tags['title']}"
-            else:
-                # Clean filename from extension and basic numbers
+                struct_query = f"artist:\"{existing_tags['artist']}\" AND recording:\"{existing_tags['title']}\""
+                print(f"Fingerprint failed. Trying structured search: '{struct_query}'")
+                search_results, search_err = search_musicbrainz_text(struct_query)
+                
+                # If structured search yielded nothing, fall back to loose search
+                if not search_results:
+                    loose_query = f"{existing_tags['artist']} {existing_tags['title']}"
+                    print(f"Structured search returned no results. Trying loose search: '{loose_query}'")
+                    search_results, search_err = search_musicbrainz_text(loose_query)
+            
+            # If still no results, or tags were missing, try cleaned filename
+            if not search_results:
                 name_clean = os.path.splitext(file_name)[0]
                 name_clean = re.sub(r'^\d+[\s.-]+', '', name_clean) # Remove starting track numbers
-                search_query = name_clean
-                
-            print(f"Fingerprint failed/insufficient. Falling back to text search: '{search_query}'")
-            search_results, search_err = search_musicbrainz_text(search_query)
+                print(f"Searching by cleaned filename: '{name_clean}'")
+                search_results, search_err = search_musicbrainz_text(name_clean)
             
             if search_results and len(search_results) > 0:
                 # Fetch details for the first search result

@@ -60,6 +60,115 @@ export default function App() {
   const [geminiInput, setGeminiInput] = useState('');
   const [isGeminiLoading, setIsGeminiLoading] = useState(false);
 
+  // Batch Organizer State
+  const [selectedOrganizerFiles, setSelectedOrganizerFiles] = useState([]);
+  const [batchMatches, setBatchMatches] = useState({});
+  const [batchState, setBatchState] = useState('idle'); // 'idle', 'matching', 'saving'
+  const [batchProgress, setBatchProgress] = useState({ current: 0, total: 0, text: '' });
+
+  const handleToggleSelectFile = (filePath) => {
+    setSelectedOrganizerFiles(prev => 
+      prev.includes(filePath)
+        ? prev.filter(f => f !== filePath)
+        : [...prev, filePath]
+    );
+  };
+
+  const handleToggleSelectAll = () => {
+    if (selectedOrganizerFiles.length === files.length) {
+      setSelectedOrganizerFiles([]);
+    } else {
+      setSelectedOrganizerFiles(files.map(f => f.file_path));
+    }
+  };
+
+  const runBatchAutoMatch = async () => {
+    if (selectedOrganizerFiles.length === 0) return;
+    setBatchState('matching');
+    setBatchProgress({ current: 0, total: selectedOrganizerFiles.length, text: 'Preparing batch identification...' });
+    
+    let count = 0;
+    const newMatches = { ...batchMatches };
+    
+    for (const filePath of selectedOrganizerFiles) {
+      count++;
+      setBatchProgress(prev => ({ 
+        ...prev, 
+        current: count, 
+        text: `Identifying track ${count} of ${selectedOrganizerFiles.length}...` 
+      }));
+      
+      try {
+        const res = await fetch(`${API_BASE}/identify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ file_path: filePath })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          newMatches[filePath] = data.metadata;
+        }
+      } catch (err) {
+        console.error(`Batch identify failed for ${filePath}:`, err);
+      }
+    }
+    
+    setBatchMatches(newMatches);
+    setBatchState('idle');
+    showStatus(`Identified ${Object.keys(newMatches).length} track(s) successfully`, 'success');
+  };
+
+  const runBatchSave = async () => {
+    const filesToSave = selectedOrganizerFiles.filter(filePath => batchMatches[filePath]);
+    if (filesToSave.length === 0) {
+      showStatus('No matches are ready to be saved. Run "Auto-Match Selected" first.', 'warning');
+      return;
+    }
+    
+    setBatchState('saving');
+    setBatchProgress({ current: 0, total: filesToSave.length, text: 'Applying batch updates...' });
+    
+    let count = 0;
+    for (const filePath of filesToSave) {
+      count++;
+      setBatchProgress(prev => ({ 
+        ...prev, 
+        current: count, 
+        text: `Saving tags for track ${count} of ${filesToSave.length}...` 
+      }));
+      
+      const metadata = batchMatches[filePath];
+      try {
+        const payload = {
+          file_path: filePath,
+          metadata: metadata,
+          cover_url: metadata.cover_url || null,
+          organize: organizeEnabled,
+          organize_pattern: organizePattern,
+          output_directory: customOutDir || null
+        };
+        
+        await fetch(`${API_BASE}/write-tags`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+      } catch (err) {
+        console.error(`Batch save failed for ${filePath}:`, err);
+      }
+    }
+    
+    // Clear batch matches for saved files
+    const remainingMatches = { ...batchMatches };
+    filesToSave.forEach(f => delete remainingMatches[f]);
+    setBatchMatches(remainingMatches);
+    
+    setSelectedOrganizerFiles([]);
+    setBatchState('idle');
+    showStatus('Batch metadata applied successfully!', 'success');
+    performScan(scanPath);
+  };
+
   // Scan directory on load if path exists in localstorage
   useEffect(() => {
     const savedPath = localStorage.getItem('scanPath');
@@ -359,6 +468,64 @@ export default function App() {
             </button>
           </div>
 
+          {/* Batch Actions Panel */}
+          {selectedOrganizerFiles.length > 0 && (
+            <div className="glass-panel p-4 flex flex-col gap-2" style={{ borderLeft: '4px solid var(--accent-primary)', marginBottom: '0.5rem' }}>
+              <div className="flex justify-between items-center">
+                <span className="text-sm font-semibold text-primary">
+                  {selectedOrganizerFiles.length} track(s) selected
+                </span>
+                <div className="flex gap-2">
+                  <button 
+                    className="btn-primary text-xs" 
+                    style={{ padding: '0.4rem 0.8rem' }}
+                    disabled={batchState !== 'idle'}
+                    onClick={runBatchAutoMatch}
+                  >
+                    <Sparkles size={12} /> Auto-Match Selected
+                  </button>
+                  <button 
+                    className="btn-secondary text-xs" 
+                    style={{ padding: '0.4rem 0.8rem' }}
+                    disabled={batchState !== 'idle'}
+                    onClick={runBatchSave}
+                  >
+                    <Save size={12} /> Apply Matches
+                  </button>
+                  <button 
+                    className="btn-secondary text-xs" 
+                    style={{ padding: '0.4rem 0.8rem', background: 'rgba(244, 63, 94, 0.1)', color: 'var(--accent-error)' }}
+                    disabled={batchState !== 'idle'}
+                    onClick={() => {
+                      setSelectedOrganizerFiles([]);
+                      setBatchMatches({});
+                    }}
+                  >
+                    <Trash2 size={12} /> Clear Selection
+                  </button>
+                </div>
+              </div>
+
+              {/* Progress indicators */}
+              {batchState !== 'idle' && (
+                <div className="mt-2">
+                  <div className="flex justify-between text-xs text-secondary mb-1">
+                    <span>{batchProgress.text}</span>
+                    <span>{batchProgress.current} / {batchProgress.total}</span>
+                  </div>
+                  <div style={{ height: '4px', background: 'rgba(255, 255, 255, 0.05)', borderRadius: '2px', overflow: 'hidden' }}>
+                    <div style={{ 
+                      height: '100%', 
+                      background: 'linear-gradient(95deg, var(--accent-primary), var(--accent-secondary))', 
+                      width: `${(batchProgress.current / batchProgress.total) * 100}%`,
+                      transition: 'width 0.2s ease-in-out'
+                    }}></div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Scanned Tracks List */}
           <div className="glass-panel file-list-container">
             {files.length === 0 ? (
@@ -369,6 +536,13 @@ export default function App() {
             ) : (
               <div>
                 <div className="table-header">
+                  <span onClick={(e) => e.stopPropagation()} style={{ display: 'flex', alignItems: 'center' }}>
+                    <input 
+                      type="checkbox" 
+                      checked={selectedOrganizerFiles.length === files.length && files.length > 0} 
+                      onChange={handleToggleSelectAll} 
+                    />
+                  </span>
                   <span>File Name</span>
                   <span>Size</span>
                   <span>Format</span>
@@ -382,6 +556,14 @@ export default function App() {
                     className={`file-row ${selectedFile?.file_path === file.file_path ? 'selected' : ''}`}
                     onClick={() => handleSelectFile(file)}
                   >
+                    <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', alignItems: 'center' }}>
+                      <input 
+                        type="checkbox" 
+                        checked={selectedOrganizerFiles.includes(file.file_path)} 
+                        onChange={() => handleToggleSelectFile(file.file_path)} 
+                      />
+                    </div>
+
                     <div className="file-name-cell">
                       <span>{file.file_name}</span>
                       <span className="file-path-sub">{file.file_path}</span>
@@ -393,7 +575,13 @@ export default function App() {
                       <span className="badge badge-lyrics">{file.format}</span>
                     </span>
                     
-                    <div className="flex gap-2">
+                    <div className="flex gap-2" style={{ flexWrap: 'wrap' }}>
+                      {batchMatches[file.file_path] && (
+                        <span className="badge badge-identified flex items-center gap-1" style={{ borderColor: 'var(--accent-cyan)', color: 'var(--accent-cyan)', background: 'rgba(6, 182, 212, 0.1)' }}>
+                          <Sparkles size={10} /> Match Ready
+                        </span>
+                      )}
+
                       {file.tags.title ? (
                         <span className="badge badge-identified">Identified</span>
                       ) : (
@@ -408,13 +596,28 @@ export default function App() {
                     </div>
 
                     <div onClick={(e) => e.stopPropagation()}>
-                      <button 
-                        className="btn-secondary text-xs"
-                        style={{ padding: '0.25rem 0.5rem' }}
-                        onClick={() => autoIdentify(file)}
-                      >
-                        Auto Match
-                      </button>
+                      {batchMatches[file.file_path] ? (
+                        <button 
+                          className="btn-primary text-xs"
+                          style={{ padding: '0.25rem 0.5rem', background: 'linear-gradient(135deg, var(--accent-cyan), var(--accent-primary))', boxShadow: 'none' }}
+                          onClick={() => {
+                            setOriginalMeta({ ...file.tags });
+                            setProposedMeta(batchMatches[file.file_path]);
+                            setSelectedFile(file);
+                            setShowDiffModal(true);
+                          }}
+                        >
+                          Review
+                        </button>
+                      ) : (
+                        <button 
+                          className="btn-secondary text-xs"
+                          style={{ padding: '0.25rem 0.5rem' }}
+                          onClick={() => autoIdentify(file)}
+                        >
+                          Auto Match
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}
