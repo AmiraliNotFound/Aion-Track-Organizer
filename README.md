@@ -71,7 +71,7 @@ The backend runs as a local FastAPI server (default: `http://localhost:8000`). T
 ### 1. Clone the repo
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/Aion-Track-Organizer.git
+git clone https://github.com/AmiraliNotFound/Aion-Track-Organizer.git
 cd Aion-Track-Organizer
 ```
 
