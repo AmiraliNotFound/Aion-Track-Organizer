@@ -26,6 +26,42 @@ def is_valid_key(key_str):
         return False
     return True
 
+def standardize_title_case(text):
+    if not text or not isinstance(text, str):
+        return ""
+    text = text.strip()
+    # Remove common download noise
+    noise_patterns = [
+        r'\s*[\(\[]?\s*official\s+(video|audio|music\s+video|hd|lyric\s+video)\s*[\)\]]?',
+        r'\s*[\(\[]?\s*(128|256|320)\s*kbps\s*[\)\]]?',
+        r'\s*[\(\[]?\s*yt\d*s?\.com\s*[\)\]]?',
+        r'\s*[\(\[]?\s*hq\s*[\)\]]?',
+        r'\s*[\(\[]?\s*mp3\s*[\)\]]?'
+    ]
+    for pat in noise_patterns:
+        text = re.sub(pat, "", text, flags=re.IGNORECASE)
+    
+    words = text.split()
+    if not words:
+        return ""
+    small_words = {"a", "an", "and", "as", "at", "but", "by", "for", "in", "nor", "of", "on", "or", "so", "the", "to", "up", "yet", "v.", "vs.", "via", "ft.", "feat."}
+    cased = []
+    for i, w in enumerate(words):
+        w_lower = w.lower()
+        if i == 0 or i == len(words) - 1 or w_lower not in small_words:
+            cased.append(w.capitalize())
+        else:
+            cased.append(w_lower)
+    return " ".join(cased).strip()
+
+def standardize_metadata(metadata):
+    if not metadata or not isinstance(metadata, dict):
+        return metadata
+    for key in ["title", "artist", "album", "album_artist", "genre"]:
+        if metadata.get(key):
+            metadata[key] = standardize_title_case(metadata[key])
+    return metadata
+
 # Tier 2 Credentials (Optional)
 SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID", "")
 SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET", "")

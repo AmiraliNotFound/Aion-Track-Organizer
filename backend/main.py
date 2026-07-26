@@ -24,7 +24,8 @@ from backend.apis import (
     get_spotify_metadata,
     get_lastfm_tags,
     search_discogs_master,
-    gemini_referee_consensus
+    gemini_referee_consensus,
+    standardize_metadata
 )
 
 # --- STARTUP LIFESPAN ---
@@ -362,6 +363,12 @@ def identify_track(req: IdentifyRequest):
             if gemini_fix.get("genre") and not proposed_metadata.get("genre"):
                 proposed_metadata["genre"] = gemini_fix["genre"]
             print(f"   ↳ Gemini Referee Corrected: Album='{proposed_metadata.get('album')}', Genre='{proposed_metadata.get('genre')}'")
+        else:
+            if is_compilation_or_bootleg:
+                print("   ↳ Gemini offline. Running heuristic bootleg/live album cleanup...")
+                proposed_metadata["album_artist"] = proposed_metadata["artist"]
+                if re.match(r"^\d{4}-\d{2}-\d{2}", album_str) or "live" in album_str.lower():
+                    proposed_metadata["album"] = f"{proposed_metadata['title']} - Single"
 
     # Step 8: LRCLIB Synced Lyrics
     print(" [TIER 8: LRCLIB Lyrics Retrieval]")
@@ -375,6 +382,9 @@ def identify_track(req: IdentifyRequest):
             print(f"   ↳ LRCLIB Lyrics Found! (Synced LRC: {bool(lyrics_data.get('synced_lyrics'))})")
         else:
             print(f"   ↳ LRCLIB query result: {lyr_err or 'No lyrics found'}")
+
+    # Standardize & Normalize Title Case Across All Fields
+    proposed_metadata = standardize_metadata(proposed_metadata)
 
     print("-" * 80)
     print(" ✅ [CONSENSUS COMPLETE] Consolidated Metadata:")
