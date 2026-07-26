@@ -18,6 +18,220 @@ if GEMINI_API_KEY:
 # AcoustID public client ID (Users can override this in their .env)
 ACOUSTID_CLIENT_KEY = os.getenv("ACOUSTID_CLIENT_KEY", "8Wa5ZCcZ")
 
+# Tier 2 Credentials (Optional)
+SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID", "")
+SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET", "")
+LASTFM_API_KEY = os.getenv("LASTFM_API_KEY", "")
+DISCOGS_TOKEN = os.getenv("DISCOGS_TOKEN", "")
+
+spotify_access_token = None
+spotify_token_expires_at = 0
+
+def get_spotify_token():
+    global spotify_access_token, spotify_token_expires_at
+    if not SPOTIFY_CLIENT_ID or not SPOTIFY_CLIENT_SECRET:
+        return None
+        
+    import time
+    if spotify_access_token and time.time() < spotify_token_expires_at - 60:
+        return spotify_access_token
+        
+    try:
+        url = "https://accounts.spotify.com/api/token"
+        resp = requests.post(
+            url,
+            data={"grant_type": "client_credentials"},
+            auth=(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET),
+            timeout=10
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            spotify_access_token = data.get("access_token")
+            spotify_token_expires_at = time.time() + data.get("expires_in", 3600)
+            return spotify_access_token
+    except Exception as e:
+        print(f"Spotify token request failed: {e}")
+    return None
+
+def get_spotify_metadata(artist, title, album=""):
+    token = get_spotify_token()
+    if not token:
+        return None, "Spotify credentials not configured"
+        
+    headers = {"Authorization": f"Bearer {token}"}
+    query = f'track:"{title}" artist:"{artist}"'
+    url = f"https://api.spotify.com/v1/search?q={urllib.parse.quote(query)}&type=track&limit=5"
+    
+    try:
+        resp = requests.get(url, headers=headers, timeout=10)
+        if resp.status_code != 200:
+            return None, f"Spotify search error: {resp.status_code}"
+            
+        data = resp.json()
+        tracks = data.get("tracks", {}).get("items", [])
+        if not tracks:
+            query_broad = f"{title} {artist}"
+            url_broad = f"https://api.spotify.com/v1/search?q={urllib.parse.quote(query_broad)}&type=track&limit=5"
+            resp = requests.get(url_broad, headers=headers, timeout=10)
+            if resp.status_code == 200:
+                tracks = resp.json().get("tracks", {}).get("items", [])
+                
+        if not tracks:
+            return None, "No Spotify matches found"
+            
+        best_track = tracks[0]
+        for tr in tracks:
+            alb_type = tr.get("album", {}).get("album_type")
+            if alb_type == "album":
+                best_track = tr
+                break
+                
+        track_id = best_track.get("id")
+        sp_title = best_track.get("name", "")
+        sp_artist = ", ".join([a.get("name", "") for a in best_track.get("artists", [])])
+        sp_album = best_track.get("album", {}).get("name", "")
+        sp_album_artist = ", ".join([a.get("name", "") for a in best_track.get("album", {}).get("artists", [])])
+        sp_release_date = best_track.get("album", {}).get("release_date", "")
+        sp_year = sp_release_date.split("-")[0] if sp_release_date else ""
+        sp_track_num = str(best_track.get("track_number", ""))
+        
+        images = best_track.get("album", {}).get("images", [])
+        sp_cover_url = images[0].get("url") if images else ""
+        
+        sp_bpm = None
+        sp_key = None
+        if track_id:
+            try:
+                feat_url = f"https://api.spotify.com/v1/audio-features/{track_id}"
+                feat_resp = requests.get(feat_url, headers=headers, timeout=5)
+                if feat_resp.status_code == 200:
+                    feat_data = feat_resp.json()
+                    if feat_data and feat_data.get("tempo"):
+                        sp_bpm = round(feat_data.get("tempo"))
+                    
+                    keys = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"]
+                    k_num = feat_data.get("key")
+                    mode = "Minor" if feat_data.get("mode") == 0 else "Major"
+                    if k_num is not None and 0 <= k_num < 12:
+                        sp_key = f"{keys[k_num]} {mode}"
+            except Exception:
+                pass
+                
+        return {
+            "title": sp_title,
+            "artist": sp_artist,
+            "album": sp_album,
+            "album_artist": sp_album_artist or sp_artist,
+            "year": sp_year,
+            "track_number": sp_track_num,
+            "cover_url": sp_cover_url,
+            "bpm": sp_bpm,
+            "key": sp_key,
+            "spotify_id": track_id
+        }, None
+        
+    except Exception as e:
+        return None, f"Spotify fetch failed: {e}"
+
+def get_lastfm_tags(artist, title):
+    api_key = LASTFM_API_KEY or "b25b959554ed76058ac220b7b2e0a026"
+    url = f"http://ws.audioscrobbler.com/2.0/?method=track.gettoptags&artist={urllib.parse.quote(artist)}&track={urllib.parse.quote(title)}&api_key={api_key}&format=json"
+    
+    try:
+        resp = requests.get(url, timeout=6)
+        if resp.status_code != 200:
+            return None, f"Last.fm error: {resp.status_code}"
+            
+        data = resp.json()
+        tags = data.get("toptags", {}).get("tag", [])
+        
+        noise = {"seen live", "favorites", "favourite", "favorite songs", "spotify", "awesome", "loved", "beautiful", "good"}
+        clean_tags = []
+        for t in tags:
+            tag_name = t.get("name", "").strip().title()
+            if tag_name and tag_name.lower() not in noise:
+                clean_tags.append(tag_name)
+                if len(clean_tags) >= 2:
+                    break
+                    
+        if clean_tags:
+            return ", ".join(clean_tags), None
+            
+        url_art = f"http://ws.audioscrobbler.com/2.0/?method=artist.gettoptags&artist={urllib.parse.quote(artist)}&api_key={api_key}&format=json"
+        resp_art = requests.get(url_art, timeout=6)
+        if resp_art.status_code == 200:
+            art_tags = resp_art.json().get("toptags", {}).get("tag", [])
+            for t in art_tags:
+                tag_name = t.get("name", "").strip().title()
+                if tag_name and tag_name.lower() not in noise:
+                    clean_tags.append(tag_name)
+                    if len(clean_tags) >= 2:
+                        break
+                        
+        return ", ".join(clean_tags) if clean_tags else None, None
+    except Exception as e:
+        return None, f"Last.fm fetch failed: {e}"
+
+def search_discogs_master(artist, title):
+    if not DISCOGS_TOKEN:
+        return None, "Discogs token missing"
+        
+    headers = {
+        "User-Agent": "AionTrackOrganizer/1.0",
+        "Authorization": f"Discogs token={DISCOGS_TOKEN}"
+    }
+    url = f"https://api.discogs.com/database/search?track={urllib.parse.quote(title)}&artist={urllib.parse.quote(artist)}&type=master"
+    try:
+        resp = requests.get(url, headers=headers, timeout=8)
+        if resp.status_code != 200:
+            return None, f"Discogs error: {resp.status_code}"
+            
+        results = resp.json().get("results", [])
+        if not results:
+            return None, "No Discogs matches"
+            
+        best = results[0]
+        genres = best.get("genre", []) + best.get("style", [])
+        genre_str = ", ".join(genres[:2]) if genres else ""
+        
+        return {
+            "album": best.get("title", ""),
+            "year": str(best.get("year", "")),
+            "cover_url": best.get("cover_image", ""),
+            "genre": genre_str
+        }, None
+    except Exception as e:
+        return None, f"Discogs fetch failed: {e}"
+
+def gemini_referee_consensus(sources, current_meta, model_name="gemini-1.5-flash"):
+    if not GEMINI_API_KEY:
+        return None
+        
+    prompt = f"""
+    You are an expert music metadata referee. I have fetched track metadata from multiple API sources.
+    Analyze the sources and resolve any conflicts. Output a single clean, accurate metadata object.
+    
+    Current File Metadata: {json.dumps(current_meta)}
+    Harvested Sources: {json.dumps(sources)}
+    
+    Rules:
+    1. Prefer official studio album names over live bootleg recordings or date-named albums (e.g. '2015-05-21: Chicago Theatre').
+    2. Provide a clean, specific Genre (do not leave genre empty if it can be determined from Last.fm tags or artist knowledge).
+    3. Ensure Title, Artist, Album, Album Artist, Year, and Genre are accurate.
+    4. Respond ONLY with a valid JSON object containing keys: 'title', 'artist', 'album', 'album_artist', 'year', 'genre', 'track_number'.
+    """
+    
+    try:
+        model = genai.GenerativeModel(model_name)
+        response = model.generate_content(
+            prompt,
+            generation_config={"response_mime_type": "application/json"}
+        )
+        return json.loads(response.text.strip())
+    except Exception as e:
+        print(f"Gemini consensus referee error: {e}")
+        return None
+
 # Get path to fpcalc binary
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 FPCALC_PATH = os.path.join(BACKEND_DIR, "bin", "fpcalc.exe" if sys.platform == "win32" else "fpcalc")

@@ -1239,9 +1239,18 @@ export default function App() {
         <div className="overlay">
           <div className="modal glass-panel glass-panel-glow">
             <h3 className="details-header" style={{ marginBottom: '0.5rem' }}>Verify Proposed Metadata</h3>
+            {proposedMeta.sources_used && proposedMeta.sources_used.length > 0 && (
+              <div className="flex flex-wrap gap-1 mb-2">
+                <span className="text-xxs text-muted flex items-center mr-1">Tiers:</span>
+                {proposedMeta.sources_used.map((src, i) => (
+                  <span key={i} className="badge badge-identified" style={{ fontSize: '0.65rem', padding: '0.15rem 0.4rem' }}>
+                    ✓ {src}
+                  </span>
+                ))}
+              </div>
+            )}
             <p className="text-xs text-secondary mb-4">
-              We identified this track using {proposedMeta.cover_url ? 'AcoustID + MusicBrainz' : 'MusicBrainz search'}.
-              Select which fields you want to update.
+              Harmonized across multiple metadata sources. Select which fields to apply.
             </p>
 
             <div className="diff-grid">
@@ -1256,7 +1265,7 @@ export default function App() {
                       alt="Proposed Cover" 
                       style={{ width: '40px', height: '40px', borderRadius: '4px', objectFit: 'cover' }}
                     />
-                    Link Found
+                    High-Res Link Found
                   </span>
                   <input type="checkbox" defaultChecked id="diff-check-cover_url" />
                 </div>
@@ -1271,7 +1280,9 @@ export default function App() {
                 { label: 'Year', key: 'year' },
                 { label: 'Genre', key: 'genre' },
                 { label: 'Track #', key: 'track_number' },
-                { label: 'Disc #', key: 'disc_number' }
+                { label: 'Disc #', key: 'disc_number' },
+                { label: 'BPM', key: 'bpm' },
+                { label: 'Key', key: 'key' }
               ].map(field => {
                 const oldValRaw = originalMeta?.[field.key];
                 const newValRaw = proposedMeta[field.key];
@@ -1332,7 +1343,7 @@ export default function App() {
                   // Apply checks for standard fields
                   [
                     'title', 'artist', 'album', 'album_artist', 
-                    'year', 'genre', 'track_number', 'disc_number'
+                    'year', 'genre', 'track_number', 'disc_number', 'bpm', 'key'
                   ].forEach(k => {
                     const el = document.getElementById(`diff-check-${k}`);
                     if (el && !el.checked) {

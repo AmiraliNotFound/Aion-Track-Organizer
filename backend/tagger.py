@@ -2,7 +2,7 @@ import os
 import re
 import mimetypes
 from mutagen.mp3 import MP3
-from mutagen.id3 import ID3, TIT2, TPE1, TALB, TPE2, TDRC, TYER, TRCK, TPOS, TCON, APIC, USLT, SYLT, Encoding, PictureType
+from mutagen.id3 import ID3, TIT2, TPE1, TALB, TPE2, TDRC, TYER, TRCK, TPOS, TCON, TBPM, TKEY, APIC, USLT, SYLT, Encoding, PictureType
 from mutagen.flac import FLAC, Picture
 from mutagen.mp4 import MP4, MP4Cover
 from mutagen.wave import WAVE
@@ -220,6 +220,10 @@ def write_tags(file_path, tag_data, cover_bytes=None, cover_mime=None):
             tags["TRCK"] = TRCK(encoding=Encoding.UTF8, text=[tag_data.get("track_number", "")])
             tags["TPOS"] = TPOS(encoding=Encoding.UTF8, text=[tag_data.get("disc_number", "")])
             tags["TCON"] = TCON(encoding=Encoding.UTF8, text=[tag_data.get("genre", "")])
+            if tag_data.get("bpm"):
+                tags["TBPM"] = TBPM(encoding=Encoding.UTF8, text=[str(tag_data["bpm"])])
+            if tag_data.get("key"):
+                tags["TKEY"] = TKEY(encoding=Encoding.UTF8, text=[str(tag_data["key"])])
             
             # Unsynced lyrics (USLT)
             lyrics = tag_data.get("lyrics", "")
