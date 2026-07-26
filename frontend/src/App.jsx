@@ -16,7 +16,9 @@ import {
   ArrowRight,
   TrendingUp,
   Cpu,
-  Trash2
+  Trash2,
+  ArrowUp,
+  ArrowDown
 } from 'lucide-react';
 
 const API_BASE = 'http://localhost:8000/api';
@@ -37,8 +39,6 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState({ type: '', text: '' });
   
   // Organization Options
-  const [organizeEnabled, setOrganizeEnabled] = useState(false);
-  const [organizePattern, setOrganizePattern] = useState('{artist}/{album} ({year})/{track_number:02d} - {title}');
   const [customOutDir, setCustomOutDir] = useState('');
 
   // Diff Modal
@@ -54,14 +54,158 @@ export default function App() {
   const [transcodeProgress, setTranscodeProgress] = useState({});
 
   // Gemini State
-  const [geminiChat, setGeminiChat] = useState([
-    { role: 'model', text: 'Hello! I am your AI Music Assistant. If you have files with very messy names, you can ask me to help parse them, or type queries here.' }
-  ]);
-  const [geminiInput, setGeminiInput] = useState('');
-  const [isGeminiLoading, setIsGeminiLoading] = useState(false);
+  // Pipeline Settings
+  // Step metadata: tier = 'free' | 'key' | 'premium'
+  const PIPELINE_STEP_META = {
+    acoustid:        { label: 'AcoustID & Waveform Fingerprinting', tier: 'free',    desc: 'Audio fingerprinting — no key needed' },
+    musicbrainz:     { label: 'MusicBrainz Text Search',            tier: 'free',    desc: 'Open music database — no key needed' },
+    itunes:          { label: 'iTunes Search API',                  tier: 'free',    desc: 'Apple catalog — no key needed, 1000×1000 art' },
+    spotify:         { label: 'Spotify Web API',                    tier: 'premium', desc: 'BPM, Key, studio albums — requires Spotify Dev account' },
+    vgmdb:           { label: 'VGMdb Soundtrack API',               tier: 'free',    desc: 'Japanese/game OSTs — no key needed' },
+    theaudiodb:      { label: 'TheAudioDB',                         tier: 'key',     desc: 'Genre & artwork fallback — public key included' },
+    lastfm:          { label: 'Last.fm Community Tags',             tier: 'key',     desc: 'Genre tags — requires free Last.fm key' },
+    discogs:         { label: 'Discogs Master Release',             tier: 'key',     desc: 'Physical release dates — requires free Discogs token' },
+    coverartarchive: { label: 'Cover Art Archive Lookup',           tier: 'free',    desc: 'MusicBrainz artwork — no key needed' },
+    gemini_referee:  { label: 'Gemini AI Referee',                  tier: 'premium', desc: 'Compilation cleanup & AI arbitration — requires Gemini key' },
+    lrclib:          { label: 'LRCLIB Lyrics Retrieval',            tier: 'free',    desc: 'Synced & plain lyrics — no key needed' },
+    genius:          { label: 'Genius Lyrics Fallback',             tier: 'key',     desc: 'Lyrics links — requires free Genius token' },
+  };
+
+  const PIPELINE_PRESETS = [
+    {
+      id: 'free',
+      name: '🆓 Free Tier',
+      badge: 'No API Required',
+      desc: 'Zero setup. Uses only open, keyless APIs. Best for trying the app.',
+      color: '#6b7280',
+      glowColor: 'rgba(107,114,128,0.25)',
+      recommended: false,
+      steps: [
+        { id: 'acoustid',        enabled: true  },
+        { id: 'musicbrainz',     enabled: true  },
+        { id: 'itunes',          enabled: true  },
+        { id: 'spotify',         enabled: false },
+        { id: 'vgmdb',           enabled: true  },
+        { id: 'theaudiodb',      enabled: false },
+        { id: 'lastfm',          enabled: false },
+        { id: 'discogs',         enabled: false },
+        { id: 'coverartarchive', enabled: true  },
+        { id: 'gemini_referee',  enabled: false },
+        { id: 'lrclib',          enabled: true  },
+        { id: 'genius',          enabled: false },
+      ],
+      geminiEnabled: false,
+    },
+    {
+      id: 'personal',
+      name: '🔑 Personal API',
+      badge: 'Recommended',
+      desc: 'Great results with free API keys. Gemini AI referee resolves conflicts.',
+      color: '#7c3aed',
+      glowColor: 'rgba(124,58,237,0.25)',
+      recommended: true,
+      steps: [
+        { id: 'acoustid',        enabled: true  },
+        { id: 'musicbrainz',     enabled: true  },
+        { id: 'itunes',          enabled: true  },
+        { id: 'spotify',         enabled: false },
+        { id: 'vgmdb',           enabled: true  },
+        { id: 'theaudiodb',      enabled: true  },
+        { id: 'lastfm',          enabled: true  },
+        { id: 'discogs',         enabled: true  },
+        { id: 'coverartarchive', enabled: true  },
+        { id: 'gemini_referee',  enabled: true  },
+        { id: 'lrclib',          enabled: true  },
+        { id: 'genius',          enabled: true  },
+      ],
+      geminiEnabled: true,
+    },
+    {
+      id: 'fullstack',
+      name: '🚀 Full Stack',
+      badge: 'Best Results',
+      desc: 'All APIs enabled. BPM, Key, Spotify art, Gemini final aggregator.',
+      color: '#059669',
+      glowColor: 'rgba(5,150,105,0.25)',
+      recommended: false,
+      steps: [
+        { id: 'acoustid',        enabled: true },
+        { id: 'itunes',          enabled: true },
+        { id: 'musicbrainz',     enabled: true },
+        { id: 'spotify',         enabled: true },
+        { id: 'lastfm',          enabled: true },
+        { id: 'discogs',         enabled: true },
+        { id: 'vgmdb',           enabled: true },
+        { id: 'theaudiodb',      enabled: true },
+        { id: 'coverartarchive', enabled: true },
+        { id: 'gemini_referee',  enabled: true },
+        { id: 'lrclib',          enabled: true },
+        { id: 'genius',          enabled: true },
+      ],
+      geminiEnabled: true,
+    },
+  ];
+
+  const [pipelineOrder, setPipelineOrder] = useState(() => {
+    try {
+      const stored = localStorage.getItem('pipelineOrder');
+      if (stored) return JSON.parse(stored);
+    } catch(e) {}
+    return [
+      { id: 'acoustid',        enabled: true  },
+      { id: 'musicbrainz',     enabled: true  },
+      { id: 'itunes',          enabled: true  },
+      { id: 'spotify',         enabled: true  },
+      { id: 'vgmdb',           enabled: true  },
+      { id: 'theaudiodb',      enabled: true  },
+      { id: 'lastfm',          enabled: true  },
+      { id: 'discogs',         enabled: true  },
+      { id: 'coverartarchive', enabled: true  },
+      { id: 'gemini_referee',  enabled: true  },
+      { id: 'lrclib',          enabled: true  },
+      { id: 'genius',          enabled: true  },
+    ];
+  });
+  
+  const [useGeminiFinal, setUseGeminiFinal] = useState(() => {
+    return localStorage.getItem('useGeminiFinal') === 'true';
+  });
+
+  const togglePipelineStep = (id) => {
+    setPipelineOrder(prev => {
+      const newOrder = prev.map(s => s.id === id ? { ...s, enabled: !s.enabled } : s);
+      localStorage.setItem('pipelineOrder', JSON.stringify(newOrder));
+      return newOrder;
+    });
+  };
+
+  const movePipelineStep = (index, direction) => {
+    setPipelineOrder(prev => {
+      const newOrder = [...prev];
+      if (direction === 'up' && index > 0) {
+        const temp = newOrder[index];
+        newOrder[index] = newOrder[index - 1];
+        newOrder[index - 1] = temp;
+      } else if (direction === 'down' && index < newOrder.length - 1) {
+        const temp = newOrder[index];
+        newOrder[index] = newOrder[index + 1];
+        newOrder[index + 1] = temp;
+      }
+      localStorage.setItem('pipelineOrder', JSON.stringify(newOrder));
+      return newOrder;
+    });
+  };
+
+  // Organization settings
+  const [organizeEnabled, setOrganizeEnabled] = useState(() => {
+    return localStorage.getItem('organizeEnabled') === 'true';
+  });
+  const [organizePattern, setOrganizePattern] = useState(() => {
+    return localStorage.getItem('organizePattern') || "{artist}/{album} ({year})/{track_number:02d} - {title}";
+  });
 
   // Gemini Config & Model Selection State
-  const [activeGeminiModel, setActiveGeminiModel] = useState('gemini-1.5-flash');
+  const [geminiFallbackModels, setGeminiFallbackModels] = useState([]);
   const [geminiModels, setGeminiModels] = useState([]);
   const [apiKeyStatus, setApiKeyStatus] = useState('missing');
   const [testStatuses, setTestStatuses] = useState({});
@@ -78,7 +222,7 @@ export default function App() {
         const configRes = await fetch(`${API_BASE}/gemini/config`);
         const configData = await configRes.json();
         if (configRes.ok) {
-          setActiveGeminiModel(configData.active_model);
+          setGeminiFallbackModels(configData.fallback_models || []);
         }
         
         // Fetch models list
@@ -117,17 +261,17 @@ export default function App() {
     initGemini();
   }, []);
 
-  const handleSelectActiveModel = async (modelName) => {
-    setActiveGeminiModel(modelName);
+  const handleUpdateFallbackModels = async (newModelsList) => {
+    setGeminiFallbackModels(newModelsList);
     try {
       await fetch(`${API_BASE}/gemini/config`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ active_model: modelName })
+        body: JSON.stringify({ fallback_models: newModelsList })
       });
-      showStatus(`Active Gemini model set to: ${modelName}`, 'success');
+      showStatus(`Updated model priority list`, 'success');
     } catch (err) {
-      console.error('Failed to save Gemini active model config:', err);
+      console.error('Failed to save Gemini fallback models config:', err);
     }
   };
 
@@ -248,7 +392,11 @@ export default function App() {
         const res = await fetch(`${API_BASE}/identify`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ file_path: filePath })
+          body: JSON.stringify({ 
+            file_path: filePath, 
+            pipeline: pipelineOrder.filter(s => s.enabled).map(s => s.id), 
+            use_gemini_final: useGeminiFinal 
+          })
         });
         const data = await res.json();
         if (res.ok && data.success) {
@@ -324,15 +472,19 @@ export default function App() {
     }
   }, []);
 
-  const showStatus = (text, type = 'info') => {
+  const showStatus = (text, type = 'info', timeout = 5000) => {
     setStatusMessage({ type, text });
-    setTimeout(() => setStatusMessage({ type: '', text: '' }), 5000);
+    if (timeout > 0) {
+      setTimeout(() => {
+        setStatusMessage(prev => prev.text === text ? { type: '', text: '' } : prev);
+      }, timeout);
+    }
   };
 
   const performScan = async (path) => {
     if (!path) return;
     setIsScanning(true);
-    showStatus('Scanning directory...', 'info');
+    showStatus('Scanning directory...', 'info', 0);
     try {
       const res = await fetch(`${API_BASE}/scan?path=${encodeURIComponent(path)}`);
       const data = await res.json();
@@ -365,9 +517,13 @@ export default function App() {
 
   const autoIdentify = async (file, forceQuery = null) => {
     setIsIdentifying(true);
-    showStatus(`Identifying track: ${file.file_name}...`, 'info');
+    showStatus(`Identifying track: ${file.file_name}...`, 'info', 0);
     try {
-      const payload = { file_path: file.file_path };
+      const payload = { 
+        file_path: file.file_path,
+        pipeline: pipelineOrder.filter(s => s.enabled).map(s => s.id),
+        use_gemini_final: useGeminiFinal
+      };
       if (forceQuery) {
         payload.query = forceQuery;
       }
@@ -397,7 +553,7 @@ export default function App() {
 
   const saveTags = async (metadata, coverUrl = null, doOrganize = null, patternOverride = null) => {
     setIsSaving(true);
-    showStatus('Writing tags and saving...', 'info');
+    showStatus('Writing tags and saving...', 'info', 0);
     try {
       const payload = {
         file_path: selectedFile.file_path,
@@ -471,7 +627,7 @@ export default function App() {
       return;
     }
 
-    showStatus(`Starting conversion of ${selectedTranscodeFiles.length} file(s)...`, 'info');
+    showStatus(`Starting conversion of ${selectedTranscodeFiles.length} file(s)...`, 'info', 0);
     
     for (const filePath of selectedTranscodeFiles) {
       setTranscodeProgress(prev => ({ ...prev, [filePath]: 'converting' }));
@@ -501,52 +657,7 @@ export default function App() {
     setSelectedTranscodeFiles([]);
   };
 
-  // Gemini chat handles
-  const handleGeminiSend = async () => {
-    if (!geminiInput.trim()) return;
-    const userMsg = geminiInput;
-    setGeminiChat(prev => [...prev, { role: 'user', text: userMsg }]);
-    setGeminiInput('');
-    setIsGeminiLoading(true);
-    
-    try {
-      // If user input is referencing a file or wants file extraction
-      let prompt = userMsg;
-      if (selectedFile) {
-        prompt += `\n(Context: Currently selected file is "${selectedFile.file_name}" inside directory "${scanPath}". It contains tags: ${JSON.stringify(selectedFile.tags)})`;
-      }
-      
-      const res = await fetch(`${API_BASE}/gemini-extract`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          file_path: selectedFile?.file_path || files[0]?.file_path,
-          folder_name: scanPath
-        })
-      });
-      const data = await res.json();
-      
-      if (res.ok && data.success) {
-        const extracted = data.metadata;
-        const answer = `I parsed the file details using my models. Here is what I extracted:\n\n` +
-          `• Title: ${extracted.title}\n` +
-          `• Artist: ${extracted.artist}\n` +
-          `• Album: ${extracted.album}\n` +
-          `• Year: ${extracted.year}\n` +
-          `• Genre: ${extracted.genre}\n\n` +
-          `Would you like to apply these tags to the file?`;
-          
-        setGeminiChat(prev => [...prev, { role: 'model', text: answer, proposedTags: extracted }]);
-      } else {
-        // Mock a general text response if no file was loaded
-        setGeminiChat(prev => [...prev, { role: 'model', text: "I'm connected to the local API. Select a track in the Organizer and click 'Ask Gemini' to extract details!" }]);
-      }
-    } catch (err) {
-      setGeminiChat(prev => [...prev, { role: 'model', text: 'Error interacting with Gemini API. Check your GEMINI_API_KEY in the backend .env.' }]);
-    } finally {
-      setIsGeminiLoading(false);
-    }
-  };
+  // Gemini chat handles removed as per user request
 
   return (
     <div className="app-container">
@@ -570,16 +681,10 @@ export default function App() {
             <FileAudio size={16} /> Transcoder
           </button>
           <button 
-            className={`nav-tab ${activeTab === 'gemini' ? 'active' : ''}`}
-            onClick={() => setActiveTab('gemini')}
+            className={`nav-tab ${activeTab === 'settings' ? 'active' : ''}`}
+            onClick={() => setActiveTab('settings')}
           >
-            <Sparkles size={16} /> Gemini Assistant
-          </button>
-          <button 
-            className={`nav-tab ${activeTab === 'gemini_config' ? 'active' : ''}`}
-            onClick={() => setActiveTab('gemini_config')}
-          >
-            <Settings size={16} /> Gemini Management
+            <Settings size={16} /> Settings
           </button>
         </nav>
 
@@ -783,7 +888,116 @@ export default function App() {
         <section className="right-panel glass-panel">
           
           {activeTab === 'organizer' && (
-            selectedFile ? (
+            showDiffModal && proposedMeta ? (
+              /* === INLINE DIFF / VERIFY PANEL — replaces editor when auto-match completes === */
+              <div className="diff-inline-panel">
+                <div className="details-header" style={{ marginBottom: '0.75rem' }}>
+                  <span>Verify Proposed Metadata</span>
+                  <span className="text-muted text-xs">{selectedFile?.format}</span>
+                </div>
+                {proposedMeta.sources_used && proposedMeta.sources_used.length > 0 && (
+                  <div className="flex flex-wrap gap-1 mb-2">
+                    <span className="text-xxs text-muted flex items-center mr-1">Tiers:</span>
+                    {proposedMeta.sources_used.map((src, i) => (
+                      <span key={i} className="badge badge-identified" style={{ fontSize: '0.65rem', padding: '0.15rem 0.4rem' }}>
+                        ✓ {src}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <p className="text-xs text-secondary mb-3">Harmonized across multiple metadata sources. Select which fields to apply.</p>
+
+                <div className="diff-grid">
+                  {/* Cover Art */}
+                  {proposedMeta.cover_url && (
+                    <div className="diff-row">
+                      <label>Artwork</label>
+                      <span className="diff-value-old">No Cover / Current Cover</span>
+                      <span className="diff-value-new flex items-center gap-2">
+                        <img src={proposedMeta.cover_url} alt="Proposed Cover" style={{ width: '40px', height: '40px', borderRadius: '4px', objectFit: 'cover' }} />
+                        High-Res Link Found
+                      </span>
+                      <input type="checkbox" defaultChecked id="diff-check-cover_url" />
+                    </div>
+                  )}
+                  {[
+                    { label: 'Title', key: 'title' },
+                    { label: 'Artist', key: 'artist' },
+                    { label: 'Album', key: 'album' },
+                    { label: 'Album Artist', key: 'album_artist' },
+                    { label: 'Year', key: 'year' },
+                    { label: 'Genre', key: 'genre' },
+                    { label: 'Track #', key: 'track_number' },
+                    { label: 'Disc #', key: 'disc_number' },
+                    { label: 'BPM', key: 'bpm' },
+                    { label: 'Key', key: 'key' }
+                  ].map(field => {
+                    const oldValRaw = originalMeta?.[field.key];
+                    const newValRaw = proposedMeta[field.key];
+                    const oldValStr = oldValRaw !== undefined && oldValRaw !== null && oldValRaw !== '' ? String(oldValRaw) : '';
+                    const newValStr = newValRaw !== undefined && newValRaw !== null && newValRaw !== '' ? String(newValRaw) : '';
+                    const hasChange = oldValStr !== newValStr;
+                    const shouldCheck = hasChange && newValStr !== '';
+                    return (
+                      <div key={field.key} className="diff-row" style={!hasChange ? { opacity: 0.5 } : {}}>
+                        <label>{field.label}</label>
+                        <span className="diff-value-old">{oldValStr || '<empty>'}</span>
+                        <span className="diff-value-new">{newValStr || '<empty>'}</span>
+                        <input type="checkbox" defaultChecked={shouldCheck} id={`diff-check-${field.key}`} />
+                      </div>
+                    );
+                  })}
+                  {proposedMeta.lyrics && (
+                    <div className="diff-row">
+                      <label>Lyrics</label>
+                      <span className="diff-value-old">{originalMeta?.lyrics ? 'Lyrics present' : '<empty>'}</span>
+                      <span className="diff-value-new">{proposedMeta.synced_lyrics ? 'Synced LRC found' : 'Plain Text found'}</span>
+                      <input type="checkbox" defaultChecked id="diff-check-lyrics" />
+                    </div>
+                  )}
+                  <div className="diff-row" style={{ background: 'rgba(91, 95, 199, 0.12)', borderRadius: '6px' }}>
+                    <label style={{ color: 'var(--accent-cyan)', fontWeight: 600 }}>Rename File</label>
+                    <span className="diff-value-old" style={{ fontSize: '0.8rem' }}>{selectedFile?.file_name}</span>
+                    <span className="diff-value-new" style={{ color: 'var(--accent-success)', fontWeight: 600, fontSize: '0.8rem' }}>
+                      {proposedMeta.artist && proposedMeta.title
+                        ? `${proposedMeta.artist} - ${proposedMeta.title}.${selectedFile?.format?.toLowerCase() || 'mp3'}`
+                        : proposedMeta.title || selectedFile?.file_name}
+                    </span>
+                    <input type="checkbox" defaultChecked id="diff-check-rename_file" />
+                  </div>
+                </div>
+
+                <div className="modal-actions" style={{ marginTop: '1rem', flexShrink: 0 }}>
+                  <button className="btn-secondary" onClick={() => { setShowDiffModal(false); setProposedMeta(null); }}>
+                    Discard
+                  </button>
+                  <button
+                    className="btn-primary"
+                    disabled={isSaving}
+                    onClick={() => {
+                      const mergedMeta = { ...proposedMeta };
+                      ['title','artist','album','album_artist','year','genre','track_number','disc_number','bpm','key'].forEach(k => {
+                        const el = document.getElementById(`diff-check-${k}`);
+                        if (el && !el.checked) mergedMeta[k] = originalMeta?.[k] || '';
+                      });
+                      const lyricsCheck = document.getElementById('diff-check-lyrics');
+                      if (lyricsCheck && !lyricsCheck.checked) {
+                        mergedMeta.lyrics = originalMeta?.lyrics || '';
+                        mergedMeta.synced_lyrics = originalMeta?.synced_lyrics || '';
+                      }
+                      const coverCheck = document.getElementById('diff-check-cover_url');
+                      const coverUrlToSave = (!coverCheck || coverCheck.checked) ? proposedMeta.cover_url : null;
+                      const renameCheck = document.getElementById('diff-check-rename_file');
+                      const doRename = renameCheck ? renameCheck.checked : true;
+                      saveTags(mergedMeta, coverUrlToSave, doRename, "{artist} - {title}");
+                    }}
+                  >
+                    {isSaving ? <RefreshCw className="animate-spin" size={16} /> : null}
+                    {isSaving ? 'Applying...' : 'Apply Selected Tags'}
+                  </button>
+                </div>
+              </div>
+            ) : selectedFile ? (
               <div>
                 <div className="details-header">
                   <span>Track Details</span>
@@ -985,7 +1199,8 @@ export default function App() {
                     disabled={isSaving}
                     onClick={() => saveTags(editedMeta)}
                   >
-                    <Save size={16} /> Save Changes
+                    {isSaving ? <RefreshCw className="animate-spin" size={16} /> : <Save size={16} />}
+                    {isSaving ? 'Saving...' : 'Save Changes'}
                   </button>
                 </div>
               </div>
@@ -996,6 +1211,7 @@ export default function App() {
               </div>
             )
           )}
+
 
           {activeTab === 'transcoder' && (
             <div className="transcoder-grid">
@@ -1083,149 +1299,255 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'gemini' && (
-            <div className="gemini-chat-container">
-              <div className="details-header">Gemini Music Assistant</div>
-              
-              <div className="chat-history">
-                {geminiChat.map((msg, index) => (
-                  <div key={index} className={`chat-message ${msg.role}`}>
-                    <div>{msg.text}</div>
-                    {msg.proposedTags && (
-                      <button 
-                        className="btn-primary mt-2 text-xs" 
-                        style={{ padding: '0.2rem 0.5rem' }}
-                        onClick={() => {
-                          setOriginalMeta({ ...selectedFile.tags });
-                          setProposedMeta(msg.proposedTags);
-                          setShowDiffModal(true);
-                        }}
-                      >
-                        Apply proposal
-                      </button>
-                    )}
-                  </div>
-                ))}
-                {isGeminiLoading && (
-                  <div className="chat-message model flex items-center gap-2">
-                    <RefreshCw className="animate-spin" size={14} /> Think with Gemini...
-                  </div>
-                )}
-              </div>
-              
-              <div className="chat-input-bar">
-                <input 
-                  type="text" 
-                  className="detail-input"
-                  placeholder="Ask Gemini to identify/explain audio details..."
-                  value={geminiInput}
-                  onChange={(e) => setGeminiInput(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && handleGeminiSend()}
-                />
-                <button className="btn-primary" onClick={handleGeminiSend}>
-                  <ArrowRight size={16} />
-                </button>
-              </div>
-            </div>
-          )}
-
-          {activeTab === 'gemini_config' && (
+          {activeTab === 'settings' && (
             <div className="gemini-settings">
               <div className="details-header">
-                <span>Gemini Model Management</span>
-                <span className={`badge ${apiKeyStatus === 'configured' ? 'badge-identified' : 'badge-unidentified'}`}>
-                  {apiKeyStatus === 'configured' ? 'API Key Configured' : 'API Key Missing'}
-                </span>
+                <span>Application Settings</span>
               </div>
 
-              {/* Active model selection card */}
-              <div className="settings-card">
-                <div className="settings-card-title">Active Gemini Model</div>
-                <div className="model-select-row">
-                  <select 
-                    value={activeGeminiModel} 
-                    onChange={(e) => handleSelectActiveModel(e.target.value)}
-                  >
-                    {geminiModels.map(m => (
-                      <option key={m.name} value={m.name}>
-                        {m.display_name}
-                      </option>
-                    ))}
-                  </select>
-                  <button 
-                    className="btn-primary" 
-                    onClick={() => testModelAvailability(activeGeminiModel)}
-                    disabled={testStatuses[activeGeminiModel]?.state === 'testing'}
-                    style={{ padding: '0.5rem 1rem', whiteSpace: 'nowrap' }}
-                  >
-                    {testStatuses[activeGeminiModel]?.state === 'testing' ? <RefreshCw className="animate-spin" size={16} /> : 'Test Active'}
-                  </button>
+              {/* ── PRESET PIPELINE TIERS ── */}
+              <div className="settings-card mb-4">
+                <div className="settings-card-title">Pipeline Presets</div>
+                <div className="text-xs text-secondary mb-3">
+                  Quick-load a pre-configured pipeline. You can fine-tune individual steps below.
                 </div>
-                
-                {testStatuses[activeGeminiModel] && (
-                  <div className={`test-result ${testStatuses[activeGeminiModel].state === 'success' ? 'text-success' : testStatuses[activeGeminiModel].state === 'error' ? 'text-error' : 'text-secondary'}`}>
-                    {testStatuses[activeGeminiModel].state === 'testing' && 'Testing model connection...'}
-                    {testStatuses[activeGeminiModel].state === 'success' && `✓ Online — Latency: ${testStatuses[activeGeminiModel].latency}s`}
-                    {testStatuses[activeGeminiModel].state === 'error' && `✗ Error: ${testStatuses[activeGeminiModel].error}`}
-                  </div>
-                )}
-              </div>
-
-              {/* Models Registry */}
-              <div className="settings-card">
-                <div className="settings-card-header">
-                  <span className="settings-card-title">Model Registry</span>
-                  <button 
-                    className="btn-xs" 
-                    onClick={() => setShowAddCustomModelModal(true)}
-                    style={{ background: 'linear-gradient(135deg, var(--accent-primary), var(--accent-secondary))', color: '#fff', border: 'none' }}
-                  >
-                    + Add Model
-                  </button>
-                </div>
-
-                <div className="model-registry-list">
-                  {geminiModels.map(model => {
-                    const status = testStatuses[model.name];
+                <div className="preset-tiers-grid">
+                  {PIPELINE_PRESETS.map(preset => {
+                    const activeIds = pipelineOrder.filter(s => s.enabled).map(s => s.id);
+                    const presetIds = preset.steps.filter(s => s.enabled).map(s => s.id);
+                    const isActive = JSON.stringify(activeIds.sort()) === JSON.stringify(presetIds.sort())
+                                  && useGeminiFinal === preset.geminiEnabled;
                     return (
-                      <div key={model.name} className="model-registry-item">
-                        <div className="model-info">
-                          <div className="model-name">{model.display_name}</div>
-                          <div className="model-id">{model.name}</div>
-                          <div className="model-desc">{model.description}</div>
-                          {status && status.state === 'error' && (
-                            <div className="text-xxs text-error mt-1">Error: {status.error}</div>
-                          )}
-                          {status && status.state === 'success' && (
-                            <div className="text-xxs text-success mt-1">Latency: {status.latency}s</div>
-                          )}
+                      <div
+                        key={preset.id}
+                        className={`preset-tier-card ${isActive ? 'active' : ''}`}
+                        style={{
+                          '--preset-color': preset.color,
+                          '--preset-glow': preset.glowColor,
+                          borderColor: isActive ? preset.color : 'rgba(255,255,255,0.08)',
+                          boxShadow: isActive ? `0 0 18px ${preset.glowColor}` : 'none',
+                        }}
+                        onClick={() => {
+                          const newOrder = preset.steps.map(s => ({ ...s }));
+                          setPipelineOrder(newOrder);
+                          localStorage.setItem('pipelineOrder', JSON.stringify(newOrder));
+                          setUseGeminiFinal(preset.geminiEnabled);
+                          localStorage.setItem('useGeminiFinal', preset.geminiEnabled);
+                        }}
+                      >
+                        <div className="preset-tier-header">
+                          <span className="preset-tier-name">{preset.name}</span>
+                          <span className="preset-tier-badge" style={{ background: preset.color }}>{preset.badge}</span>
                         </div>
-                        
-                        <div className="model-actions">
-                          {status && (
-                            <span className={`status-dot ${status.state}`} title={status.state === 'success' ? 'Online' : status.state === 'error' ? 'Error' : 'Testing'}></span>
-                          )}
-                          
-                          <button 
-                            className="btn-xs"
-                            onClick={() => testModelAvailability(model.name)}
-                            disabled={status?.state === 'testing'}
-                          >
-                            {status?.state === 'testing' ? 'Testing...' : 'Test'}
-                          </button>
-
-                          {model.is_custom && (
-                            <button 
-                              className="btn-xs danger"
-                              onClick={() => handleRemoveCustomModel(model.name)}
-                            >
-                              Delete
-                            </button>
-                          )}
+                        <p className="preset-tier-desc">{preset.desc}</p>
+                        <div className="preset-tier-steps">
+                          {preset.steps.filter(s => s.enabled).map(s => (
+                            <span key={s.id} className={`preset-step-tag tier-${PIPELINE_STEP_META[s.id]?.tier || 'free'}`}>
+                              {PIPELINE_STEP_META[s.id]?.label.split(' ')[0]}
+                            </span>
+                          ))}
                         </div>
                       </div>
                     );
                   })}
+                </div>
+              </div>
+
+              {/* ── DATA PROCESSING PIPELINE ── */}
+              <div className="settings-card mb-4">
+                <div className="settings-card-title">Data Processing Pipeline</div>
+                <div className="text-xs text-secondary mb-3 flex items-center gap-3">
+                  <span>Drag to reorder (highest priority = top). Color legend:</span>
+                  <span className="pipeline-legend-dot tier-free">Free</span>
+                  <span className="pipeline-legend-dot tier-key">Needs Key</span>
+                  <span className="pipeline-legend-dot tier-premium">Premium</span>
+                </div>
+
+                <div className="flex flex-col gap-2 mb-4">
+                  {pipelineOrder.map((step, idx) => {
+                    const meta = PIPELINE_STEP_META[step.id] || { label: step.id, tier: 'free', desc: '' };
+                    const tierColors = { free: '#22c55e', key: '#f59e0b', premium: '#a855f7' };
+                    const tierColor = tierColors[meta.tier] || '#6b7280';
+                    return (
+                      <div
+                        key={step.id}
+                        className={`pipeline-step-row ${!step.enabled ? 'disabled' : ''}`}
+                        style={{ borderLeft: `3px solid ${step.enabled ? tierColor : 'rgba(255,255,255,0.08)'}` }}
+                      >
+                        <label className="flex items-center gap-3 cursor-pointer flex-grow min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={step.enabled}
+                            onChange={() => togglePipelineStep(step.id)}
+                          />
+                          <div className="flex flex-col min-w-0">
+                            <span className="text-sm font-medium" style={{ color: step.enabled ? '#f0f0f0' : '#555' }}>
+                              <span className="text-muted text-xs mr-1 font-mono">{(idx + 1).toString().padStart(2, '0')}.</span>
+                              {meta.label}
+                            </span>
+                            <span className="text-xxs truncate" style={{ color: step.enabled ? '#888' : '#444' }}>{meta.desc}</span>
+                          </div>
+                        </label>
+                        <div className="flex gap-1 flex-shrink-0">
+                          <button
+                            className="p-1 rounded hover:bg-neutral-800 text-secondary hover:text-primary transition-colors disabled:opacity-20"
+                            disabled={idx === 0}
+                            onClick={() => movePipelineStep(idx, 'up')}
+                            title="Move Up"
+                          >
+                            <ArrowUp size={13} />
+                          </button>
+                          <button
+                            className="p-1 rounded hover:bg-neutral-800 text-secondary hover:text-primary transition-colors disabled:opacity-20"
+                            disabled={idx === pipelineOrder.length - 1}
+                            onClick={() => movePipelineStep(idx, 'down')}
+                            title="Move Down"
+                          >
+                            <ArrowDown size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="border-t border-[var(--border-color)] pt-3 mt-2">
+                  <label className="flex flex-col gap-1">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={useGeminiFinal}
+                        onChange={(e) => {
+                          setUseGeminiFinal(e.target.checked);
+                          localStorage.setItem('useGeminiFinal', e.target.checked);
+                        }}
+                      />
+                      <span className="text-sm font-semibold" style={{ color: '#a855f7' }}>✦ Gemini Final Aggregator</span>
+                    </div>
+                    <span className="text-xs text-secondary ml-6">
+                      Sends all harvested metadata to Gemini for smart conflict resolution and final cleanup. Highly recommended when Gemini key is set.
+                    </span>
+                  </label>
+                </div>
+              </div>
+
+              {/* ── FILE ORGANIZATION ── */}
+              <div className="settings-card mb-4">
+                <div className="settings-card-title">File Organization</div>
+                <div className="text-xs text-secondary mb-3">
+                  Configure how files are renamed and moved when applying tags.
+                </div>
+                <div className="flex flex-col gap-3">
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={organizeEnabled}
+                      onChange={(e) => {
+                        setOrganizeEnabled(e.target.checked);
+                        localStorage.setItem('organizeEnabled', e.target.checked);
+                      }}
+                    />
+                    <span className="text-sm">Auto-organize files on save</span>
+                  </label>
+                  <div>
+                    <label className="text-xs text-secondary block mb-1">Organization Pattern</label>
+                    <input
+                      type="text"
+                      className="detail-input w-full"
+                      value={organizePattern}
+                      onChange={(e) => {
+                        setOrganizePattern(e.target.value);
+                        localStorage.setItem('organizePattern', e.target.value);
+                      }}
+                      placeholder="{artist}/{album} ({year})/{track_number:02d} - {title}"
+                    />
+                    <div className="text-xs text-muted mt-1">
+                      Tokens: <code>{'{artist}'}</code> <code>{'{album}'}</code> <code>{'{year}'}</code> <code>{'{track_number:02d}'}</code> <code>{'{title}'}</code>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* ── GEMINI AI ── */}
+              <div className="details-header" style={{ marginTop: '1.5rem' }}>
+                <span>Gemini AI</span>
+                <span className={`badge ${apiKeyStatus === 'configured' ? 'badge-identified' : 'badge-unidentified'}`}>
+                  {apiKeyStatus === 'configured' ? '✓ API Key Configured' : '⚠ API Key Missing'}
+                </span>
+              </div>
+
+              <div className="settings-card">
+                <div className="settings-card-title">Fallback Model Priority</div>
+                <div className="text-xs text-secondary mb-3">
+                  Models are tried in order. If the first fails (rate limit, unavailability), the next is used automatically.
+                </div>
+
+                <div className="flex flex-col gap-2 mb-3">
+                  {geminiFallbackModels.map((modelName, index) => {
+                    const m = geminiModels.find(gm => gm.name === modelName);
+                    const displayName = m ? m.display_name : modelName;
+                    const status = testStatuses[modelName];
+                    return (
+                      <div key={`${modelName}-${index}`} className="pipeline-step-row" style={{ borderLeft: '3px solid #a855f7' }}>
+                        <div className="flex items-center gap-3 flex-grow min-w-0">
+                          <span className="text-muted text-xs font-mono flex-shrink-0">{(index + 1).toString().padStart(2,'0')}.</span>
+                          <div className="flex flex-col min-w-0">
+                            <span className="text-sm font-medium truncate">{displayName}</span>
+                            <span className="text-xxs text-muted font-mono truncate">{modelName}</span>
+                          </div>
+                          {status && (
+                            <span
+                              className={`status-dot ${status.state} flex-shrink-0`}
+                              title={status.state === 'success' ? `Online (${status.latency}s)` : status.state === 'error' ? `Error: ${status.error}` : 'Testing...'}
+                            />
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 flex-shrink-0">
+                          <button className="btn-xs" disabled={status?.state === 'testing'} onClick={() => testModelAvailability(modelName)}>
+                            {status?.state === 'testing' ? '...' : 'Test'}
+                          </button>
+                          <button className="btn-xs" disabled={index === 0} onClick={() => {
+                            const l = [...geminiFallbackModels];
+                            [l[index-1], l[index]] = [l[index], l[index-1]];
+                            handleUpdateFallbackModels(l);
+                          }}>↑</button>
+                          <button className="btn-xs" disabled={index === geminiFallbackModels.length - 1} onClick={() => {
+                            const l = [...geminiFallbackModels];
+                            [l[index+1], l[index]] = [l[index], l[index+1]];
+                            handleUpdateFallbackModels(l);
+                          }}>↓</button>
+                          <button className="btn-xs danger" onClick={() => {
+                            handleUpdateFallbackModels(geminiFallbackModels.filter((_, i) => i !== index));
+                          }}>✕</button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {geminiFallbackModels.length === 0 && (
+                    <div className="text-sm text-error p-2">⚠ No models configured — API calls will fail.</div>
+                  )}
+                </div>
+
+                {/* Add model manually */}
+                <div className="flex gap-2 pt-3 border-t border-[var(--border-color)]">
+                  <input
+                    type="text"
+                    className="detail-input flex-1 text-xs font-mono"
+                    placeholder="e.g. models/gemini-2.0-flash"
+                    value={customModelName}
+                    onChange={(e) => setCustomModelName(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') handleAddCustomModel(customModelName); }}
+                  />
+                  <button
+                    className="btn-primary"
+                    style={{ whiteSpace: 'nowrap', padding: '0.4rem 0.9rem' }}
+                    onClick={() => handleAddCustomModel(customModelName)}
+                  >
+                    + Add Model
+                  </button>
+                </div>
+                <div className="text-xxs text-muted mt-2">
+                  Full model list: <a href="https://ai.google.dev/gemini-api/docs/models" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-primary)' }}>ai.google.dev/gemini-api/docs/models</a>
                 </div>
               </div>
             </div>
@@ -1234,159 +1556,7 @@ export default function App() {
         </section>
       </main>
 
-      {/* METADATA DIFF VIEWER MODAL */}
-      {showDiffModal && proposedMeta && (
-        <div className="overlay">
-          <div className="modal glass-panel glass-panel-glow">
-            <h3 className="details-header" style={{ marginBottom: '0.5rem' }}>Verify Proposed Metadata</h3>
-            {proposedMeta.sources_used && proposedMeta.sources_used.length > 0 && (
-              <div className="flex flex-wrap gap-1 mb-2">
-                <span className="text-xxs text-muted flex items-center mr-1">Tiers:</span>
-                {proposedMeta.sources_used.map((src, i) => (
-                  <span key={i} className="badge badge-identified" style={{ fontSize: '0.65rem', padding: '0.15rem 0.4rem' }}>
-                    ✓ {src}
-                  </span>
-                ))}
-              </div>
-            )}
-            <p className="text-xs text-secondary mb-4">
-              Harmonized across multiple metadata sources. Select which fields to apply.
-            </p>
-
-            <div className="diff-grid">
-              {/* Cover Art Image Diff */}
-              {proposedMeta.cover_url && (
-                <div className="diff-row">
-                  <label>Artwork</label>
-                  <span className="diff-value-old">No Cover / Current Cover</span>
-                  <span className="diff-value-new flex items-center gap-2">
-                    <img 
-                      src={proposedMeta.cover_url} 
-                      alt="Proposed Cover" 
-                      style={{ width: '40px', height: '40px', borderRadius: '4px', objectFit: 'cover' }}
-                    />
-                    High-Res Link Found
-                  </span>
-                  <input type="checkbox" defaultChecked id="diff-check-cover_url" />
-                </div>
-              )}
-
-              {/* Text Tag Diffs */}
-              {[
-                { label: 'Title', key: 'title' },
-                { label: 'Artist', key: 'artist' },
-                { label: 'Album', key: 'album' },
-                { label: 'Album Artist', key: 'album_artist' },
-                { label: 'Year', key: 'year' },
-                { label: 'Genre', key: 'genre' },
-                { label: 'Track #', key: 'track_number' },
-                { label: 'Disc #', key: 'disc_number' },
-                { label: 'BPM', key: 'bpm' },
-                { label: 'Key', key: 'key' }
-              ].map(field => {
-                const oldValRaw = originalMeta?.[field.key];
-                const newValRaw = proposedMeta[field.key];
-                
-                const oldValStr = oldValRaw !== undefined && oldValRaw !== null && oldValRaw !== '' ? String(oldValRaw) : '';
-                const newValStr = newValRaw !== undefined && newValRaw !== null && newValRaw !== '' ? String(newValRaw) : '';
-                
-                const oldVal = oldValStr || '<empty>';
-                const newVal = newValStr || '<empty>';
-                
-                const hasChange = oldValStr !== newValStr;
-                // Only check by default if there is a change AND the proposed value is not empty.
-                // If proposed value is empty, keep unchecked by default to prevent wiping existing tags.
-                const shouldCheck = hasChange && newValStr !== '';
-                
-                return (
-                  <div key={field.key} className="diff-row" style={!hasChange ? { opacity: 0.6 } : {}}>
-                    <label>{field.label}</label>
-                    <span className="diff-value-old">{oldVal}</span>
-                    <span className="diff-value-new">{newVal}</span>
-                    <input 
-                      type="checkbox" 
-                      defaultChecked={shouldCheck} 
-                      id={`diff-check-${field.key}`} 
-                    />
-                  </div>
-                );
-              })}
-
-              {/* Lyrics Diff */}
-              {proposedMeta.lyrics && (
-                <div className="diff-row">
-                  <label>Lyrics</label>
-                  <span className="diff-value-old">
-                    {originalMeta?.lyrics ? 'Lyrics present' : '<empty>'}
-                  </span>
-                  <span className="diff-value-new">
-                    {proposedMeta.synced_lyrics ? 'Synced LRC found' : 'Plain Text found'}
-                  </span>
-                  <input type="checkbox" defaultChecked id="diff-check-lyrics" />
-                </div>
-              )}
-
-              {/* Physical File Renaming Preview */}
-              <div className="diff-row" style={{ background: 'rgba(91, 95, 199, 0.12)', borderRadius: '6px', margin: '0.4rem 0' }}>
-                <label style={{ color: 'var(--accent-cyan)', fontWeight: 600 }}>Rename File</label>
-                <span className="diff-value-old" style={{ fontSize: '0.8rem' }}>{selectedFile?.file_name}</span>
-                <span className="diff-value-new" style={{ color: 'var(--accent-success)', fontWeight: 600, fontSize: '0.8rem' }}>
-                  {proposedMeta.artist && proposedMeta.title
-                    ? `${proposedMeta.artist} - ${proposedMeta.title}.${selectedFile?.format?.toLowerCase() || 'mp3'}`
-                    : `${proposedMeta.title || selectedFile?.file_name}`}
-                </span>
-                <input type="checkbox" defaultChecked id="diff-check-rename_file" />
-              </div>
-            </div>
-
-            <div className="modal-actions">
-              <button 
-                className="btn-secondary" 
-                onClick={() => setShowDiffModal(false)}
-              >
-                Cancel
-              </button>
-              <button 
-                className="btn-primary"
-                onClick={() => {
-                  // Collect selected edits
-                  const mergedMeta = { ...proposedMeta };
-                  
-                  // Apply checks for standard fields
-                  [
-                    'title', 'artist', 'album', 'album_artist', 
-                    'year', 'genre', 'track_number', 'disc_number', 'bpm', 'key'
-                  ].forEach(k => {
-                    const el = document.getElementById(`diff-check-${k}`);
-                    if (el && !el.checked) {
-                      mergedMeta[k] = originalMeta?.[k] || '';
-                    }
-                  });
-
-                  // Apply check for lyrics
-                  const lyricsCheck = document.getElementById('diff-check-lyrics');
-                  if (lyricsCheck && !lyricsCheck.checked) {
-                    mergedMeta.lyrics = originalMeta?.lyrics || '';
-                    mergedMeta.synced_lyrics = originalMeta?.synced_lyrics || '';
-                  }
-
-                  // Apply check for cover art
-                  const coverCheck = document.getElementById('diff-check-cover_url');
-                  const coverUrlToSave = (!coverCheck || coverCheck.checked) ? proposedMeta.cover_url : null;
-
-                  // Apply check for physical file renaming
-                  const renameCheck = document.getElementById('diff-check-rename_file');
-                  const doRename = renameCheck ? renameCheck.checked : true;
-
-                  saveTags(mergedMeta, coverUrlToSave, doRename, "{artist} - {title}");
-                }}
-              >
-                Apply Selected Tags
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* METADATA DIFF VIEWER — now rendered inline in the details panel, no popup */}
 
       {/* ADD CUSTOM GEMINI MODEL MODAL */}
       {showAddCustomModelModal && (

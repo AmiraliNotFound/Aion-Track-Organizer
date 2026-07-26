@@ -25,7 +25,12 @@ from backend.apis import (
     get_lastfm_tags,
     search_discogs_master,
     gemini_referee_consensus,
-    standardize_metadata
+    standardize_metadata,
+    search_itunes_text,
+    search_vgmdb,
+    get_genius_lyrics,
+    get_theaudiodb_data,
+    gemini_final_aggregator
 )
 
 # --- STARTUP LIFESPAN ---
@@ -50,7 +55,8 @@ app.add_middleware(
 
 
 # --- GLOBAL APP STATE ---
-ACTIVE_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "models/gemini-2.5-flash")
+_env_models = os.getenv("GEMINI_FALLBACK_MODELS", "models/gemini-2.0-flash,models/gemini-1.5-flash")
+GEMINI_MODELS_FALLBACK_LIST = [m.strip() for m in _env_models.split(",") if m.strip()]
 
 
 
@@ -59,6 +65,8 @@ ACTIVE_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "models/gemini-2.5-flash")
 class IdentifyRequest(BaseModel):
     file_path: str
     query: Optional[str] = None
+    pipeline: Optional[list[str]] = None
+    use_gemini_final: Optional[bool] = False
 
 class TagWriteRequest(BaseModel):
     file_path: str
@@ -79,7 +87,7 @@ class GeminiRequest(BaseModel):
     folder_name: Optional[str] = ""
 
 class GeminiConfigRequest(BaseModel):
-    active_model: str
+    fallback_models: list[str]
 
 class GeminiTestModelRequest(BaseModel):
     model_name: str
@@ -127,7 +135,7 @@ def build_organized_path(base_dir, pattern, metadata, extension):
     path_rel = path_rel.replace("{album}", album)
     path_rel = path_rel.replace("{year}", year)
     path_rel = path_rel.replace("{track_number:02d}", track_str_2)
-    path_rel = path_rel.replace("{track_number}", track_str)
+    path_rel = path_rel.replace("{track_number}", track_str_2)
 
     # Standardize slashes to forward slashes for joining
     path_rel = path_rel.replace("\\", "/")
@@ -143,9 +151,23 @@ def build_organized_path(base_dir, pattern, metadata, extension):
     if not sanitized_parts:
         sanitized_parts = [artist, album, f"{track_str_2} - {title}"]
 
-    # Join and append extension
-    final_rel_path = os.path.join(*sanitized_parts) + extension
-    return os.path.abspath(os.path.join(base_dir, final_rel_path))
+    # Join parts to form the relative path without extension
+    final_rel_path = os.path.join(*sanitized_parts)
+    full_path = os.path.abspath(os.path.join(base_dir, final_rel_path))
+    
+    # Enforce Windows MAX_PATH limit (keep it under 250 for safety)
+    max_len = 250
+    if len(full_path) + len(extension) > max_len:
+        excess = (len(full_path) + len(extension)) - max_len
+        filename = sanitized_parts[-1]
+        
+        # Ensure we have enough characters left to truncate safely
+        if len(filename) > excess + 3:
+            sanitized_parts[-1] = filename[:-(excess + 3)].strip() + "..."
+            final_rel_path = os.path.join(*sanitized_parts)
+            full_path = os.path.abspath(os.path.join(base_dir, final_rel_path))
+            
+    return full_path + extension
 
 
 # --- API ROUTES ---
@@ -170,7 +192,7 @@ def scan_directory(path: str = Query(..., description="Absolute path of the dire
                     stats = os.stat(full_path)
                     
                     # Read current tag metadata
-                    tags = read_tags(full_path)
+                    tags = standardize_metadata(read_tags(full_path))
                     
                     files_list.append({
                         "file_path": os.path.abspath(full_path),
@@ -184,10 +206,54 @@ def scan_directory(path: str = Query(..., description="Absolute path of the dire
         raise HTTPException(status_code=500, detail=f"Failed to scan directory: {str(e)}")
 
 
+def update_meta(proposed, field_sources, pipeline, step_name, key, value):
+    if not value:
+        return
+    
+    # Allow step to update its own previous values
+    if field_sources.get(key) == step_name:
+        proposed[key] = value
+        return
+
+    # Special referee / aggregator steps can always overwrite
+    if step_name in ["gemini_referee", "gemini_final_aggregator"]:
+        proposed[key] = value
+        field_sources[key] = step_name
+        return
+
+    # If the key has not been set by any API yet, allow it
+    if key not in field_sources:
+        proposed[key] = value
+        field_sources[key] = step_name
+        return
+        
+    old_step = field_sources[key]
+    if old_step in ["gemini_referee", "gemini_final_aggregator"]:
+        # Do not let raw APIs overwrite a referee's correction
+        return
+
+    try:
+        old_idx = pipeline.index(old_step)
+        new_idx = pipeline.index(step_name)
+        if new_idx < old_idx:
+            proposed[key] = value
+            field_sources[key] = step_name
+    except ValueError:
+        proposed[key] = value
+        field_sources[key] = step_name
+
+def update_meta_dict(proposed, field_sources, pipeline, step_name, data):
+    if not data:
+        return
+    for k, v in data.items():
+        if k in ["title", "artist", "album", "album_artist", "year", "track_number", "disc_number", "genre", "cover_url", "bpm", "key", "mbid", "release_id"]:
+            update_meta(proposed, field_sources, pipeline, step_name, k, v)
+
+
 @app.post("/api/identify")
 def identify_track(req: IdentifyRequest):
     """
-    Executes Multi-Source Tiered Consensus Engine (Spotify, MusicBrainz, Last.fm, Discogs, LRCLIB, Gemini).
+    Executes Multi-Source Tiered Consensus Engine based on user-defined pipeline.
     """
     file_path = req.file_path
     if not os.path.exists(file_path):
@@ -197,8 +263,12 @@ def identify_track(req: IdentifyRequest):
     file_name = os.path.basename(file_path)
     folder_name = os.path.basename(os.path.dirname(file_path))
 
+    pipeline = req.pipeline or ["acoustid", "musicbrainz", "itunes", "spotify", "lastfm", "discogs", "vgmdb", "theaudiodb", "coverartarchive", "gemini_referee", "lrclib", "genius"]
+    use_gemini_final = req.use_gemini_final
+
     sources_used = []
     harvested = {}
+    field_sources = {} # Tracks which step set which field to enforce priority
 
     proposed_metadata = {
         "title": existing_tags.get("title") or os.path.splitext(file_name)[0],
@@ -221,43 +291,48 @@ def identify_track(req: IdentifyRequest):
 
     print("\n" + "="*80)
     print(f" 🎵 [IDENTIFY ENGINE] Processing File: '{file_name}'")
+    print(f" ⚙️ [PIPELINE] {' -> '.join(pipeline)}")
+    if use_gemini_final: print(" ⚙️ [AGGREGATOR] Gemini Final Aggregation ENABLED")
     print("="*80)
 
-    # Step 1: Acoustic Fingerprinting & MusicBrainz Primary Lookup
-    print(" [TIER 1: AcoustID & Waveform Fingerprinting]")
     found_via_fingerprint = False
-    fingerprint_data, err = generate_fingerprint(file_path)
-    if fingerprint_data:
-        duration = fingerprint_data["duration"]
-        fingerprint = fingerprint_data["fingerprint"]
-        print(f"   ↳ Generated Chromaprint fingerprint (Duration: {duration}s).")
-        matches, lookup_err = lookup_acoustid(duration, fingerprint)
-        if matches and len(matches) > 0 and matches[0]["score"] > 0.6:
-            best_match = matches[0]
-            print(f"   ↳ AcoustID Match Found! Score: {best_match['score']:.2f} | Title: '{best_match['title']}'")
-            mb_rec, mb_err = get_musicbrainz_recording_details(best_match["mbid"])
-            if mb_rec:
-                proposed_metadata.update(mb_rec)
-                found_via_fingerprint = True
-                sources_used.append("AcoustID")
-                sources_used.append("MusicBrainz")
-                harvested["musicbrainz"] = mb_rec
-                print(f"   ↳ MusicBrainz Details: Album='{mb_rec.get('album')}', Artist='{mb_rec.get('artist')}'")
+    fingerprint_data = None
+    
+    if "acoustid" in pipeline:
+        print(" [PIPELINE STEP: AcoustID & Waveform Fingerprinting]")
+        f_data, err = generate_fingerprint(file_path)
+        if f_data:
+            fingerprint_data = f_data
+            duration = f_data["duration"]
+            fingerprint = f_data["fingerprint"]
+            print(f"   ↳ Generated Chromaprint fingerprint (Duration: {duration}s).")
+            matches, lookup_err = lookup_acoustid(duration, fingerprint)
+            if matches and len(matches) > 0 and matches[0]["score"] > 0.6:
+                best_match = matches[0]
+                print(f"   ↳ AcoustID Match Found! Score: {best_match['score']:.2f} | Title: '{best_match['title']}'")
+                
+                mb_rec, mb_err = get_musicbrainz_recording_details(best_match["mbid"])
+                if mb_rec:
+                    update_meta_dict(proposed_metadata, field_sources, pipeline, "acoustid", mb_rec)
+                    found_via_fingerprint = True
+                    sources_used.append("AcoustID")
+                    sources_used.append("MusicBrainz")
+                    harvested["musicbrainz"] = mb_rec
+                    print(f"   ↳ MusicBrainz Details: Album='{mb_rec.get('album')}', Artist='{mb_rec.get('artist')}'")
+            else:
+                print("   ↳ AcoustID lookup returned no high-confidence match.")
         else:
-            print("   ↳ AcoustID lookup returned no high-confidence match.")
-    else:
-        print(f"   ↳ Fingerprint generation skipped/failed: {err}")
+            print(f"   ↳ Fingerprint generation skipped/failed: {err}")
 
-    # Step 2: MusicBrainz Text Search Fallback
-    if req.query or not found_via_fingerprint:
-        print(" [TIER 2: MusicBrainz Text Search Engine]")
-        query_str = req.query or (f"artist:\"{existing_tags['artist']}\" AND recording:\"{existing_tags['title']}\"" if existing_tags.get("artist") and existing_tags.get("title") else os.path.splitext(file_name)[0])
+    if "musicbrainz" in pipeline and not found_via_fingerprint:
+        print(" [PIPELINE STEP: MusicBrainz Text Search]")
+        query_str = req.query or (f"artist:\"{proposed_metadata['artist']}\" AND recording:\"{proposed_metadata['title']}\"" if proposed_metadata.get("artist") and proposed_metadata.get("title") else os.path.splitext(file_name)[0])
         print(f"   ↳ Executing search query: '{query_str}'")
         search_results, _ = search_musicbrainz_text(query_str)
         if search_results and len(search_results) > 0:
             mb_rec, _ = get_musicbrainz_recording_details(search_results[0]["mbid"])
             if mb_rec:
-                proposed_metadata.update(mb_rec)
+                update_meta_dict(proposed_metadata, field_sources, pipeline, "musicbrainz", mb_rec)
                 if "MusicBrainz" not in sources_used:
                     sources_used.append("MusicBrainz")
                 harvested["musicbrainz"] = mb_rec
@@ -265,123 +340,233 @@ def identify_track(req: IdentifyRequest):
         else:
             print("   ↳ MusicBrainz text search returned no results.")
 
-    # Step 3: Spotify Web API Integration
-    print(" [TIER 3: Spotify Web API (Commercial Catalog, Artwork, BPM, Key)]")
-    sp_artist = proposed_metadata.get("artist") or existing_tags.get("artist")
-    sp_title = proposed_metadata.get("title") or existing_tags.get("title")
-    if sp_artist and sp_title:
-        sp_meta, sp_err = get_spotify_metadata(sp_artist, sp_title, proposed_metadata.get("album", ""))
-        if sp_meta:
-            sources_used.append("Spotify")
-            harvested["spotify"] = sp_meta
-            
-            if sp_meta.get("album") and (not proposed_metadata.get("album") or re.match(r"^\d{4}-\d{2}-\d{2}", str(proposed_metadata.get("album"))) or "bootleg" in str(proposed_metadata.get("album")).lower()):
-                proposed_metadata["album"] = sp_meta["album"]
-                proposed_metadata["album_artist"] = sp_meta.get("album_artist") or sp_artist
+    if "itunes" in pipeline:
+        print(" [PIPELINE STEP: iTunes Search API]")
+        if proposed_metadata.get("artist") and proposed_metadata.get("title"):
+            it_meta, it_err = search_itunes_text(proposed_metadata.get("artist"), proposed_metadata.get("title"))
+            if it_meta:
+                sources_used.append("iTunes")
+                harvested["itunes"] = it_meta
                 
-            if sp_meta.get("cover_url"):
-                proposed_metadata["cover_url"] = sp_meta["cover_url"]
-            if sp_meta.get("bpm"):
-                proposed_metadata["bpm"] = sp_meta["bpm"]
-            if sp_meta.get("key"):
-                proposed_metadata["key"] = sp_meta["key"]
-            print(f"   ↳ Spotify Match: Album='{sp_meta.get('album')}' | BPM={sp_meta.get('bpm')} | Key='{sp_meta.get('key')}' | Cover Art=640x640 CDN")
+                update_meta_dict(proposed_metadata, field_sources, pipeline, "itunes", it_meta)
+                print(f"   ↳ iTunes Match: Album='{it_meta.get('album')}', Year='{it_meta.get('year')}', Cover=1000x1000")
+            else:
+                print(f"   ↳ iTunes skipped/no match: {it_err}")
         else:
-            print(f"   ↳ Spotify skipped/no match: {sp_err}")
-    else:
-        print("   ↳ Skipped Spotify lookup (insufficient title/artist).")
+            print("   ↳ Skipped iTunes (insufficient metadata)")
+            
+    if "spotify" in pipeline:
+        print(" [PIPELINE STEP: Spotify Web API]")
+        sp_artist = proposed_metadata.get("artist")
+        sp_title = proposed_metadata.get("title")
+        if sp_artist and sp_title:
+            sp_meta, sp_err = get_spotify_metadata(sp_artist, sp_title, proposed_metadata.get("album", ""))
+            if sp_meta:
+                sources_used.append("Spotify")
+                harvested["spotify"] = sp_meta
+                
+                # Spotify album overrides bootleg or date album name safely
+                if sp_meta.get("album"):
+                    cur_album = proposed_metadata.get("album", "")
+                    is_date_or_bootleg = re.match(r"^\d{4}-\d{2}-\d{2}", str(cur_album)) or "bootleg" in str(cur_album).lower()
+                    if is_date_or_bootleg or not cur_album:
+                        update_meta(proposed_metadata, field_sources, pipeline, "spotify", "album", sp_meta["album"])
+                        update_meta(proposed_metadata, field_sources, pipeline, "spotify", "album_artist", sp_meta.get("album_artist") or sp_artist)
+                
+                update_meta(proposed_metadata, field_sources, pipeline, "spotify", "cover_url", sp_meta.get("cover_url"))
+                update_meta(proposed_metadata, field_sources, pipeline, "spotify", "bpm", sp_meta.get("bpm"))
+                update_meta(proposed_metadata, field_sources, pipeline, "spotify", "key", sp_meta.get("key"))
+                print(f"   ↳ Spotify Match: Album='{sp_meta.get('album')}' | BPM={sp_meta.get('bpm')} | Key='{sp_meta.get('key')}'")
+            else:
+                print(f"   ↳ Spotify skipped/no match: {sp_err}")
 
-    # Step 4: Last.fm Community Tags
-    print(" [TIER 4: Last.fm Community Genre Engine]")
-    if sp_artist and sp_title:
-        lfm_genres, lfm_err = get_lastfm_tags(sp_artist, sp_title)
-        if lfm_genres:
-            sources_used.append("Last.fm")
-            harvested["lastfm_genre"] = lfm_genres
-            proposed_metadata["genre"] = lfm_genres
-            print(f"   ↳ Last.fm Tags Found: '{lfm_genres}'")
-        else:
-            print(f"   ↳ Last.fm query result: {lfm_err or 'No tags'}")
+    if "vgmdb" in pipeline:
+        print(" [PIPELINE STEP: VGMdb Soundtrack API]")
+        if proposed_metadata.get("artist") and proposed_metadata.get("title"):
+            vgm_meta, vgm_err = search_vgmdb(proposed_metadata.get("artist"), proposed_metadata.get("title"))
+            if vgm_meta:
+                sources_used.append("VGMdb")
+                harvested["vgmdb"] = vgm_meta
+                update_meta_dict(proposed_metadata, field_sources, pipeline, "vgmdb", vgm_meta)
+                print(f"   ↳ VGMdb Match: Album='{vgm_meta.get('album')}'")
+            else:
+                print(f"   ↳ VGMdb skipped/no match: {vgm_err}")
+                
+    if "theaudiodb" in pipeline:
+        print(" [PIPELINE STEP: TheAudioDB]")
+        if proposed_metadata.get("artist") and proposed_metadata.get("album"):
+            tadb_meta, tadb_err = get_theaudiodb_data(proposed_metadata.get("artist"), proposed_metadata.get("album"))
+            if tadb_meta:
+                sources_used.append("TheAudioDB")
+                harvested["theaudiodb"] = tadb_meta
+                update_meta_dict(proposed_metadata, field_sources, pipeline, "theaudiodb", tadb_meta)
+                print(f"   ↳ TheAudioDB Match: Genre='{tadb_meta.get('genre')}'")
+            else:
+                print(f"   ↳ TheAudioDB skipped/no match: {tadb_err}")
 
-    # Step 5: Discogs Master Release
-    print(" [TIER 5: Discogs Master Release Fallback]")
-    if sp_artist and sp_title and (not proposed_metadata.get("year") or not proposed_metadata.get("cover_url")):
-        discogs_data, disc_err = search_discogs_master(sp_artist, sp_title)
-        if discogs_data:
-            sources_used.append("Discogs")
-            harvested["discogs"] = discogs_data
-            if not proposed_metadata.get("year") and discogs_data.get("year"):
-                proposed_metadata["year"] = discogs_data["year"]
-            if not proposed_metadata.get("cover_url") and discogs_data.get("cover_url"):
-                proposed_metadata["cover_url"] = discogs_data["cover_url"]
-            if not proposed_metadata.get("genre") and discogs_data.get("genre"):
-                proposed_metadata["genre"] = discogs_data["genre"]
-            print(f"   ↳ Discogs Match: Master Year='{discogs_data.get('year')}' | Genre='{discogs_data.get('genre')}'")
-        else:
-            print(f"   ↳ Discogs skipped/no match: {disc_err}")
-    else:
-        print("   ↳ Discogs skipped (metadata complete or token omitted).")
+    if "lastfm" in pipeline:
+        print(" [PIPELINE STEP: Last.fm Community Tags]")
+        sp_artist = proposed_metadata.get("artist")
+        sp_title = proposed_metadata.get("title")
+        if sp_artist and sp_title:
+            lfm_genres, lfm_err = get_lastfm_tags(sp_artist, sp_title)
+            if lfm_genres:
+                sources_used.append("Last.fm")
+                harvested["lastfm_genre"] = {"genre": lfm_genres}
+                update_meta(proposed_metadata, field_sources, pipeline, "lastfm", "genre", lfm_genres)
+                print(f"   ↳ Last.fm Tags Found: '{lfm_genres}'")
+            else:
+                print(f"   ↳ Last.fm query result: {lfm_err or 'No tags'}")
 
-    # Step 6: Cover Art Archive Fallback
-    if not proposed_metadata.get("cover_url") and proposed_metadata.get("release_id"):
-        print(" [TIER 6: Cover Art Archive Lookup]")
-        cover_url, _ = get_cover_art_url(proposed_metadata["release_id"])
-        if cover_url:
-            proposed_metadata["cover_url"] = cover_url
-            print("   ↳ Cover Art Archive: Image URL retrieved.")
+    if "discogs" in pipeline:
+        print(" [PIPELINE STEP: Discogs Master Release]")
+        sp_artist = proposed_metadata.get("artist")
+        sp_title = proposed_metadata.get("title")
+        if sp_artist and sp_title:
+            discogs_data, disc_err = search_discogs_master(sp_artist, sp_title)
+            if discogs_data:
+                sources_used.append("Discogs")
+                harvested["discogs"] = discogs_data
+                update_meta_dict(proposed_metadata, field_sources, pipeline, "discogs", discogs_data)
+                print(f"   ↳ Discogs Match: Master Year='{discogs_data.get('year')}' | Genre='{discogs_data.get('genre')}'")
+            else:
+                print(f"   ↳ Discogs skipped/no match: {disc_err}")
 
-    # Step 7: Bootleg / Compilation & Gemini AI Referee
-    print(" [TIER 7: Gemini AI Referee & Compilation Cleanup]")
-    album_str = str(proposed_metadata.get("album", ""))
-    album_artist_str = str(proposed_metadata.get("album_artist", ""))
-    title_str = str(proposed_metadata.get("title", ""))
-    
-    is_compilation_or_bootleg = (
-        album_artist_str == "Various Artists" or
-        "various artists" in album_artist_str.lower() or
-        "compilation" in album_str.lower() or
-        "bootleg" in album_str.lower() or
-        ("live" in album_str.lower() and "live" not in title_str.lower()) or
-        bool(re.match(r"^\d{4}-\d{2}-\d{2}", album_str))
-    )
-    
-    if (is_compilation_or_bootleg or not proposed_metadata.get("genre")) and proposed_metadata.get("title") and proposed_metadata.get("artist"):
-        print(f"   ↳ Triggering Gemini AI referee for album/genre cleanup...")
-        gemini_fix = gemini_correct_compilation(
-            proposed_metadata["title"],
-            proposed_metadata["artist"],
-            proposed_metadata["album"],
-            model_name=ACTIVE_GEMINI_MODEL
+    if "coverartarchive" in pipeline:
+        if not proposed_metadata.get("cover_url") and proposed_metadata.get("release_id"):
+            print(" [PIPELINE STEP: Cover Art Archive Lookup]")
+            cover_url, _ = get_cover_art_url(proposed_metadata["release_id"])
+            if cover_url:
+                update_meta(proposed_metadata, field_sources, pipeline, "coverartarchive", "cover_url", cover_url)
+                print("   ↳ Cover Art Archive: Image URL retrieved.")
+
+    if "gemini_referee" in pipeline:
+        print(" [PIPELINE STEP: Gemini AI Referee & Compilation Cleanup]")
+        album_str = str(proposed_metadata.get("album", ""))
+        album_artist_str = str(proposed_metadata.get("album_artist", ""))
+        title_str = str(proposed_metadata.get("title", ""))
+        
+        is_compilation_or_bootleg = (
+            album_artist_str == "Various Artists" or
+            "various artists" in album_artist_str.lower() or
+            "compilation" in album_str.lower() or
+            "bootleg" in album_str.lower() or
+            ("live" in album_str.lower() and "live" not in title_str.lower()) or
+            bool(re.match(r"^\d{4}-\d{2}-\d{2}", album_str))
         )
-        if gemini_fix:
-            sources_used.append("Gemini AI")
-            if gemini_fix.get("album") and is_compilation_or_bootleg:
-                proposed_metadata["album"] = gemini_fix["album"]
-                proposed_metadata["album_artist"] = gemini_fix.get("album_artist", proposed_metadata["artist"])
-            if gemini_fix.get("year") and not proposed_metadata.get("year"):
-                proposed_metadata["year"] = str(gemini_fix["year"])
-            if gemini_fix.get("genre") and not proposed_metadata.get("genre"):
-                proposed_metadata["genre"] = gemini_fix["genre"]
-            print(f"   ↳ Gemini Referee Corrected: Album='{proposed_metadata.get('album')}', Genre='{proposed_metadata.get('genre')}'")
-        else:
-            if is_compilation_or_bootleg:
-                print("   ↳ Gemini offline. Running heuristic bootleg/live album cleanup...")
-                proposed_metadata["album_artist"] = proposed_metadata["artist"]
-                if re.match(r"^\d{4}-\d{2}-\d{2}", album_str) or "live" in album_str.lower():
-                    proposed_metadata["album"] = f"{proposed_metadata['title']} - Single"
+        
+        if (is_compilation_or_bootleg or not proposed_metadata.get("genre")) and proposed_metadata.get("title") and proposed_metadata.get("artist"):
+            print(f"   ↳ Triggering Gemini AI referee for album/genre cleanup...")
+            gemini_fix = gemini_correct_compilation(
+                proposed_metadata["title"],
+                proposed_metadata["artist"],
+                proposed_metadata["album"],
+                harvested_candidates=harvested,
+                fallback_models=GEMINI_MODELS_FALLBACK_LIST
+            )
+            if gemini_fix:
+                sources_used.append("Gemini AI")
+                harvested["gemini_referee"] = gemini_fix
+                if gemini_fix.get("album") and is_compilation_or_bootleg:
+                    update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "album", gemini_fix["album"])
+                    update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "album_artist", gemini_fix.get("album_artist", proposed_metadata["artist"]))
+                    
+                    old_cover = proposed_metadata.get("cover_url", "")
+                    proposed_metadata["cover_url"] = "" # Reset cover to find studio one
+                    field_sources["cover_url"] = "gemini_referee"
+                    print(f"   ↳ Invalidate old compilation cover. Searching MusicBrainz for authoritative metadata on '{gemini_fix['album']}'...")
+                    
+                    new_mb_query = f'artist:"{proposed_metadata["artist"]}" AND release:"{gemini_fix["album"]}" AND recording:"{proposed_metadata["title"]}"'
+                    new_mb_results, _ = search_musicbrainz_text(new_mb_query)
+                    
+                    if not new_mb_results:
+                        new_mb_query = f'artist:"{proposed_metadata["artist"]}" AND release:"{gemini_fix["album"]}"'
+                        new_mb_results, _ = search_musicbrainz_text(new_mb_query)
 
-    # Step 8: LRCLIB Synced Lyrics
-    print(" [TIER 8: LRCLIB Lyrics Retrieval]")
-    dur = fingerprint_data.get("duration", 0) if fingerprint_data else 0
-    if proposed_metadata.get("title") and proposed_metadata.get("artist"):
-        lyrics_data, lyr_err = get_lyrics(proposed_metadata["title"], proposed_metadata["artist"], proposed_metadata.get("album", ""), dur)
-        if lyrics_data and (lyrics_data.get("lyrics") or lyrics_data.get("synced_lyrics")):
-            sources_used.append("LRCLIB")
-            proposed_metadata["lyrics"] = lyrics_data.get("lyrics") or ""
-            proposed_metadata["synced_lyrics"] = lyrics_data.get("synced_lyrics") or ""
-            print(f"   ↳ LRCLIB Lyrics Found! (Synced LRC: {bool(lyrics_data.get('synced_lyrics'))})")
+                    found_new_cover = False
+                    if new_mb_results and len(new_mb_results) > 0:
+                        best_match = new_mb_results[0]
+                        update_meta_dict(proposed_metadata, field_sources, pipeline, "gemini_referee", best_match)
+                        
+                        new_rel_id = best_match.get("release_id")
+                        if new_rel_id:
+                            new_cover, _ = get_cover_art_url(new_rel_id)
+                            if new_cover:
+                                update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "cover_url", new_cover)
+                                found_new_cover = True
+                                print("   ↳ Found new cover art for the studio album via MusicBrainz!")
+                    
+                    # Fallback cover art search via iTunes using corrected studio album
+                    if not found_new_cover:
+                        print(f"   ↳ MusicBrainz didn't find cover. Re-querying iTunes for '{gemini_fix['album']}'...")
+                        it_meta, _ = search_itunes_text(proposed_metadata["artist"], gemini_fix["album"])
+                        if it_meta and it_meta.get("cover_url"):
+                            update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "cover_url", it_meta["cover_url"])
+                            found_new_cover = True
+                            print("   ↳ Found studio cover art via iTunes re-query!")
+
+                    # Last resort fallback: restore the old cover if it matched the correct studio album
+                    if not found_new_cover and old_cover:
+                        update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "cover_url", old_cover)
+                        print("   ↳ Restored original matched cover art as fallback.")
+                    
+                    if not proposed_metadata.get("track_number"):
+                        if gemini_fix.get("track_number"):
+                            update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "track_number", str(gemini_fix["track_number"]))
+                        elif "single" in str(gemini_fix["album"]).lower():
+                            update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "track_number", "1")
+                            
+                update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "year", str(gemini_fix.get("year", "")))
+                update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "genre", gemini_fix.get("genre", ""))
+                print(f"   ↳ Gemini Referee Corrected: Album='{proposed_metadata.get('album')}', Genre='{proposed_metadata.get('genre')}', Track='{proposed_metadata.get('track_number')}'")
+            else:
+                if is_compilation_or_bootleg:
+                    print("   ↳ Gemini offline. Running heuristic bootleg/live album cleanup...")
+                    update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "album_artist", proposed_metadata["artist"])
+                    if re.match(r"^\d{4}-\d{2}-\d{2}", album_str) or "live" in album_str.lower():
+                        update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "album", f"{proposed_metadata['title']} - Single")
+
+    if "lrclib" in pipeline:
+        print(" [PIPELINE STEP: LRCLIB Lyrics Retrieval]")
+        dur = fingerprint_data.get("duration", 0) if fingerprint_data else 0
+        if proposed_metadata.get("title") and proposed_metadata.get("artist"):
+            lyrics_data, lyr_err = get_lyrics(proposed_metadata["title"], proposed_metadata["artist"], proposed_metadata.get("album", ""), dur)
+            if lyrics_data and (lyrics_data.get("lyrics") or lyrics_data.get("synced_lyrics")):
+                sources_used.append("LRCLIB")
+                harvested["lrclib"] = lyrics_data
+                update_meta(proposed_metadata, field_sources, pipeline, "lrclib", "lyrics", lyrics_data.get("lyrics") or "")
+                update_meta(proposed_metadata, field_sources, pipeline, "lrclib", "synced_lyrics", lyrics_data.get("synced_lyrics") or "")
+                print(f"   ↳ LRCLIB Lyrics Found! (Synced LRC: {bool(lyrics_data.get('synced_lyrics'))})")
+            else:
+                print(f"   ↳ LRCLIB query result: {lyr_err or 'No lyrics found'}")
+                
+    if "genius" in pipeline and not proposed_metadata.get("lyrics") and not proposed_metadata.get("synced_lyrics"):
+        print(" [PIPELINE STEP: Genius Lyrics Fallback]")
+        if proposed_metadata.get("title") and proposed_metadata.get("artist"):
+            gen_meta, gen_err = get_genius_lyrics(proposed_metadata.get("artist"), proposed_metadata.get("title"))
+            if gen_meta:
+                sources_used.append("Genius")
+                harvested["genius"] = gen_meta
+                update_meta(proposed_metadata, field_sources, pipeline, "genius", "lyrics", f"Lyrics available at: {gen_meta.get('lyrics_url')}")
+                print(f"   ↳ Genius Lyrics Link Found!")
+            else:
+                print(f"   ↳ Genius query result: {gen_err}")
+
+    if use_gemini_final:
+        print(" [PIPELINE STEP: Gemini AI Final Aggregator]")
+        gemini_meta, err = gemini_final_aggregator(harvested, pipeline, GEMINI_MODELS_FALLBACK_LIST)
+        if gemini_meta:
+            sources_used.append("Gemini Final Aggregator")
+            for k in ["title", "artist", "album", "album_artist", "year", "track_number", "disc_number", "genre", "cover_url", "bpm", "key"]:
+                if gemini_meta.get(k):
+                    update_meta(proposed_metadata, field_sources, pipeline, "gemini_final_aggregator", k, str(gemini_meta[k]))
+            print("   ↳ Gemini Final Aggregator successfully consolidated metadata.")
         else:
-            print(f"   ↳ LRCLIB query result: {lyr_err or 'No lyrics found'}")
+            print(f"   ↳ Gemini Final Aggregator failed: {err}")
+
+    # Safeguard: Default album_artist to artist if missing
+    if not proposed_metadata.get("album_artist") and proposed_metadata.get("artist"):
+        proposed_metadata["album_artist"] = proposed_metadata["artist"]
 
     # Standardize & Normalize Title Case Across All Fields
     proposed_metadata = standardize_metadata(proposed_metadata)
@@ -398,8 +583,8 @@ def identify_track(req: IdentifyRequest):
     print("=" * 80 + "\n")
 
     proposed_metadata["sources_used"] = sources_used
+    
     return {"success": True, "metadata": proposed_metadata, "method": "tiered_consensus"}
-
 
 @app.post("/api/write-tags")
 def write_tags_endpoint(req: TagWriteRequest):
@@ -501,14 +686,14 @@ def gemini_extract_endpoint(req: GeminiRequest):
     # Read existing tags to pass as context
     tags = read_tags(file_path)
     
-    metadata, err = gemini_extract_metadata(filename, folder, tags, model_name=ACTIVE_GEMINI_MODEL)
+    metadata, err = gemini_extract_metadata(filename, folder, tags, fallback_models=GEMINI_MODELS_FALLBACK_LIST)
     if err:
         raise HTTPException(status_code=500, detail=err)
         
     return {"success": True, "metadata": metadata}
 
 
-def save_model_to_env(model_name):
+def save_models_to_env(model_names: list[str]):
     env_path = os.path.join(os.path.dirname(__file__), ".env")
     lines = []
     if os.path.exists(env_path):
@@ -516,31 +701,34 @@ def save_model_to_env(model_name):
             lines = f.readlines()
     new_lines = []
     found = False
+    models_str = ",".join(model_names)
     for line in lines:
-        if line.startswith("GEMINI_MODEL="):
-            new_lines.append(f"GEMINI_MODEL={model_name}\n")
+        if line.startswith("GEMINI_FALLBACK_MODELS="):
+            new_lines.append(f"GEMINI_FALLBACK_MODELS={models_str}\n")
             found = True
+        elif line.startswith("GEMINI_MODEL="):
+            continue # Remove old key
         else:
             new_lines.append(line)
     if not found:
-        new_lines.append(f"\nGEMINI_MODEL={model_name}\n")
+        new_lines.append(f"\nGEMINI_FALLBACK_MODELS={models_str}\n")
     with open(env_path, "w", encoding="utf-8") as f:
         f.writelines(new_lines)
 
 @app.get("/api/gemini/config")
 def get_gemini_config():
-    return {"active_model": ACTIVE_GEMINI_MODEL}
+    return {"fallback_models": GEMINI_MODELS_FALLBACK_LIST}
 
 
 @app.post("/api/gemini/config")
 def set_gemini_config(req: GeminiConfigRequest):
-    global ACTIVE_GEMINI_MODEL
-    ACTIVE_GEMINI_MODEL = req.active_model
+    global GEMINI_MODELS_FALLBACK_LIST
+    GEMINI_MODELS_FALLBACK_LIST = req.fallback_models
     try:
-        save_model_to_env(req.active_model)
+        save_models_to_env(req.fallback_models)
     except Exception as e:
-        print(f"Failed to persist GEMINI_MODEL to .env: {e}")
-    return {"success": True, "active_model": ACTIVE_GEMINI_MODEL}
+        print(f"Failed to persist GEMINI_FALLBACK_MODELS to .env: {e}")
+    return {"success": True, "fallback_models": GEMINI_MODELS_FALLBACK_LIST}
 
 
 @app.get("/api/gemini/models")
