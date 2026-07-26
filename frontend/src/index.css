@@ -659,3 +659,75 @@ body {
 .text-sm { font-size: 0.85rem; }
 .text-muted { color: var(--text-muted); }
 .cursor-pointer { cursor: pointer; }
+
+/* Status Dot Indicator for Gemini Management */
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.1);
+  transition: var(--transition-smooth);
+}
+
+.status-dot.testing {
+  background: var(--accent-secondary);
+  box-shadow: 0 0 8px var(--accent-secondary);
+  animation: pulse-orange 1.5s infinite;
+}
+
+.status-dot.success {
+  background: #10b981; /* Green */
+  box-shadow: 0 0 10px rgba(16, 185, 129, 0.6);
+  animation: pulse-green 2s infinite;
+}
+
+.status-dot.error {
+  background: var(--accent-error);
+  box-shadow: 0 0 10px rgba(244, 63, 94, 0.6);
+}
+
+/* Animations */
+@keyframes pulse-green {
+  0% {
+    transform: scale(0.95);
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
+  }
+  70% {
+    transform: scale(1);
+    box-shadow: 0 0 0 6px rgba(16, 185, 129, 0);
+  }
+  100% {
+    transform: scale(0.95);
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
+  }
+}
+
+@keyframes pulse-orange {
+  0% {
+    transform: scale(0.95);
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.7);
+  }
+  70% {
+    transform: scale(1);
+    box-shadow: 0 0 0 6px rgba(245, 158, 11, 0);
+  }
+  100% {
+    transform: scale(0.95);
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0);
+  }
+}
+
+/* Typography/Size Utilities */
+.text-xxs {
+  font-size: 0.65rem;
+}
+.text-error {
+  color: var(--accent-error);
+}
+.text-success {
+  color: #10b981;
+}
+.text-xxs {
+  font-size: 0.65rem;
+}

@@ -44,6 +44,11 @@ app.add_middleware(
 )
 
 
+# --- GLOBAL APP STATE ---
+ACTIVE_GEMINI_MODEL = "gemini-1.5-flash"
+
+
+
 # --- DATA MODELS ---
 
 class IdentifyRequest(BaseModel):
@@ -67,6 +72,12 @@ class ConvertRequest(BaseModel):
 class GeminiRequest(BaseModel):
     file_path: str
     folder_name: Optional[str] = ""
+
+class GeminiConfigRequest(BaseModel):
+    active_model: str
+
+class GeminiTestModelRequest(BaseModel):
+    model_name: str
 
 
 # --- FILENAME SANITIZATION FOR WINDOWS ---
@@ -270,7 +281,8 @@ def identify_track(req: IdentifyRequest):
         gemini_fix = gemini_correct_compilation(
             proposed_metadata["title"],
             proposed_metadata["artist"],
-            proposed_metadata["album"]
+            proposed_metadata["album"],
+            model_name=ACTIVE_GEMINI_MODEL
         )
         if gemini_fix and gemini_fix.get("album") and gemini_fix.get("album_artist"):
             print(f"Gemini corrected compilation to: '{gemini_fix['album']}' by '{gemini_fix['album_artist']}'")
@@ -414,8 +426,100 @@ def gemini_extract_endpoint(req: GeminiRequest):
     # Read existing tags to pass as context
     tags = read_tags(file_path)
     
-    metadata, err = gemini_extract_metadata(filename, folder, tags)
+    metadata, err = gemini_extract_metadata(filename, folder, tags, model_name=ACTIVE_GEMINI_MODEL)
     if err:
         raise HTTPException(status_code=500, detail=err)
         
     return {"success": True, "metadata": metadata}
+
+
+@app.get("/api/gemini/config")
+def get_gemini_config():
+    return {"active_model": ACTIVE_GEMINI_MODEL}
+
+
+@app.post("/api/gemini/config")
+def set_gemini_config(req: GeminiConfigRequest):
+    global ACTIVE_GEMINI_MODEL
+    ACTIVE_GEMINI_MODEL = req.active_model
+    return {"success": True, "active_model": ACTIVE_GEMINI_MODEL}
+
+
+@app.get("/api/gemini/models")
+def list_gemini_models():
+    from backend.apis import GEMINI_API_KEY
+    import google.generativeai as genai
+    
+    fallback_models = [
+        {
+            "name": "models/gemini-1.5-flash",
+            "display_name": "Gemini 1.5 Flash (Recommended)",
+            "description": "Fast, lightweight model for general tasks and quick filename metadata extraction.",
+            "supported": True
+        },
+        {
+            "name": "models/gemini-1.5-flash-8b",
+            "display_name": "Gemini 1.5 Flash 8B",
+            "description": "High-speed, cost-efficient model for simpler, high-volume classification.",
+            "supported": True
+        },
+        {
+            "name": "models/gemini-1.5-pro",
+            "display_name": "Gemini 1.5 Pro",
+            "description": "Highly capable model for complex reasoning and advanced tag extraction.",
+            "supported": True
+        },
+        {
+            "name": "models/gemini-2.0-flash-exp",
+            "display_name": "Gemini 2.0 Flash (Experimental)",
+            "description": "Next-generation fast experimental model with enhanced reasoning capability.",
+            "supported": True
+        }
+    ]
+    
+    if not GEMINI_API_KEY:
+        return {"success": False, "error": "API Key is missing", "models": fallback_models, "api_key_status": "missing"}
+        
+    try:
+        # Retrieve models from Google AI API
+        api_models = []
+        for m in genai.list_models():
+            # Filter only generation models (exclude embeddings, etc.)
+            if "generateContent" in m.supported_generation_methods:
+                api_models.append({
+                    "name": m.name,
+                    "display_name": m.display_name,
+                    "description": m.description or "No description available.",
+                    "supported": True
+                })
+        
+        if not api_models:
+            return {"success": True, "models": fallback_models, "api_key_status": "configured"}
+            
+        return {"success": True, "models": api_models, "api_key_status": "configured"}
+    except Exception as e:
+        print(f"Failed to fetch models from API: {str(e)}")
+        return {"success": False, "error": str(e), "models": fallback_models, "api_key_status": "configured_but_failed"}
+
+
+@app.post("/api/gemini/test-model")
+def test_gemini_model(req: GeminiTestModelRequest):
+    from backend.apis import GEMINI_API_KEY
+    import google.generativeai as genai
+    import time
+    
+    if not GEMINI_API_KEY:
+        return {"success": False, "error": "Gemini API key is not configured in your .env"}
+        
+    try:
+        model = genai.GenerativeModel(req.model_name)
+        start_time = time.time()
+        response = model.generate_content("test", generation_config={"max_output_tokens": 5})
+        latency = round(time.time() - start_time, 2)
+        
+        if response.text:
+            return {"success": True, "latency": latency, "response_sample": response.text.strip()}
+        else:
+            return {"success": False, "error": "Received empty response from model"}
+    except Exception as e:
+        return {"success": False, "error": str(e)}

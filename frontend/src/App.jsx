@@ -60,6 +60,152 @@ export default function App() {
   const [geminiInput, setGeminiInput] = useState('');
   const [isGeminiLoading, setIsGeminiLoading] = useState(false);
 
+  // Gemini Config & Model Selection State
+  const [activeGeminiModel, setActiveGeminiModel] = useState('gemini-1.5-flash');
+  const [geminiModels, setGeminiModels] = useState([]);
+  const [apiKeyStatus, setApiKeyStatus] = useState('missing');
+  const [testStatuses, setTestStatuses] = useState({});
+  const [showAddCustomModelModal, setShowAddCustomModelModal] = useState(false);
+  const [customModelName, setCustomModelName] = useState('');
+  const [customAddedModels, setCustomAddedModels] = useState([]);
+  const [registrySearchQuery, setRegistrySearchQuery] = useState('');
+
+  // Fetch active model config and model list from backend on mount
+  useEffect(() => {
+    const initGemini = async () => {
+      try {
+        // Fetch active model
+        const configRes = await fetch(`${API_BASE}/gemini/config`);
+        const configData = await configRes.json();
+        if (configRes.ok) {
+          setActiveGeminiModel(configData.active_model);
+        }
+        
+        // Fetch models list
+        const modelsRes = await fetch(`${API_BASE}/gemini/models`);
+        const modelsData = await modelsRes.json();
+        if (modelsRes.ok) {
+          setGeminiModels(modelsData.models);
+          setApiKeyStatus(modelsData.api_key_status);
+        }
+
+        // Load custom models from localStorage
+        const savedCustom = localStorage.getItem('customGeminiModels');
+        if (savedCustom) {
+          const parsed = JSON.parse(savedCustom);
+          setCustomAddedModels(parsed);
+          
+          // Append custom models to selection list if they aren't already fetched
+          setGeminiModels(prev => {
+            const existingNames = prev.map(m => m.name);
+            const customToAdd = parsed
+              .filter(name => !existingNames.includes(name))
+              .map(name => ({
+                name: name,
+                display_name: name.replace('models/', '') + ' (Custom)',
+                description: 'Custom added user model.',
+                supported: true,
+                is_custom: true
+              }));
+            return [...prev, ...customToAdd];
+          });
+        }
+      } catch (err) {
+        console.error('Failed to fetch Gemini configuration:', err);
+      }
+    };
+    initGemini();
+  }, []);
+
+  const handleSelectActiveModel = async (modelName) => {
+    setActiveGeminiModel(modelName);
+    try {
+      await fetch(`${API_BASE}/gemini/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active_model: modelName })
+      });
+      showStatus(`Active Gemini model set to: ${modelName}`, 'success');
+    } catch (err) {
+      console.error('Failed to save Gemini active model config:', err);
+    }
+  };
+
+  const testModelAvailability = async (modelName) => {
+    setTestStatuses(prev => ({
+      ...prev,
+      [modelName]: { state: 'testing', error: '' }
+    }));
+
+    try {
+      const res = await fetch(`${API_BASE}/gemini/test-model`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model_name: modelName })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setTestStatuses(prev => ({
+          ...prev,
+          [modelName]: { state: 'success', latency: data.latency, response_sample: data.response_sample }
+        }));
+      } else {
+        setTestStatuses(prev => ({
+          ...prev,
+          [modelName]: { state: 'error', error: data.error || 'Connection failed' }
+        }));
+      }
+    } catch (err) {
+      setTestStatuses(prev => ({
+        ...prev,
+        [modelName]: { state: 'error', error: 'Network error connecting to backend API' }
+      }));
+    }
+  };
+
+  const handleAddCustomModel = (modelName) => {
+    if (!modelName.trim()) return;
+    const cleanName = modelName.trim().startsWith('models/') ? modelName.trim() : `models/${modelName.trim()}`;
+    
+    if (customAddedModels.includes(cleanName)) {
+      showStatus('Model is already in your list!', 'warning');
+      return;
+    }
+
+    const updated = [...customAddedModels, cleanName];
+    setCustomAddedModels(updated);
+    localStorage.setItem('customGeminiModels', JSON.stringify(updated));
+
+    // Append to active selection models list
+    setGeminiModels(prev => [
+      ...prev,
+      {
+        name: cleanName,
+        display_name: cleanName.replace('models/', '') + ' (Custom)',
+        description: 'Custom added user model.',
+        supported: true,
+        is_custom: true
+      }
+    ]);
+
+    setCustomModelName('');
+    showStatus(`Added custom model: ${cleanName}`, 'success');
+  };
+
+  const handleRemoveCustomModel = (modelName) => {
+    const updated = customAddedModels.filter(m => m !== modelName);
+    setCustomAddedModels(updated);
+    localStorage.setItem('customGeminiModels', JSON.stringify(updated));
+
+    setGeminiModels(prev => prev.filter(m => m.name !== modelName));
+    
+    // Fallback if active model was deleted
+    if (activeGeminiModel === modelName) {
+      handleSelectActiveModel('models/gemini-1.5-flash');
+    }
+    showStatus(`Removed custom model: ${modelName}`, 'success');
+  };
+
   // Batch Organizer State
   const [selectedOrganizerFiles, setSelectedOrganizerFiles] = useState([]);
   const [batchMatches, setBatchMatches] = useState({});
@@ -427,6 +573,12 @@ export default function App() {
             onClick={() => setActiveTab('gemini')}
           >
             <Sparkles size={16} /> Gemini Assistant
+          </button>
+          <button 
+            className={`nav-tab ${activeTab === 'gemini_config' ? 'active' : ''}`}
+            onClick={() => setActiveTab('gemini_config')}
+          >
+            <Settings size={16} /> Gemini Management
           </button>
         </nav>
 
@@ -975,6 +1127,116 @@ export default function App() {
             </div>
           )}
 
+          {activeTab === 'gemini_config' && (
+            <div className="flex flex-col gap-4">
+              <div className="details-header flex justify-between items-center">
+                <span>Gemini Model Management</span>
+                <span className={`badge ${apiKeyStatus === 'configured' ? 'badge-identified' : 'badge-unidentified'}`}>
+                  {apiKeyStatus === 'configured' ? 'API Key Configured' : 'API Key Missing'}
+                </span>
+              </div>
+
+              {/* Model selection card */}
+              <div className="glass-panel p-4 flex flex-col gap-3">
+                <label className="text-sm font-semibold text-secondary">Active Gemini Model</label>
+                <div className="flex gap-2">
+                  <select 
+                    className="detail-input flex-1"
+                    value={activeGeminiModel} 
+                    onChange={(e) => handleSelectActiveModel(e.target.value)}
+                    style={{ background: 'var(--bg-input)', border: '1px solid var(--border-light)', borderRadius: '8px', color: 'var(--text-primary)', padding: '0.5rem' }}
+                  >
+                    {geminiModels.map(m => (
+                      <option key={m.name} value={m.name}>
+                        {m.display_name}
+                      </option>
+                    ))}
+                  </select>
+                  <button 
+                    className="btn-primary" 
+                    onClick={() => testModelAvailability(activeGeminiModel)}
+                    disabled={testStatuses[activeGeminiModel]?.state === 'testing'}
+                    style={{ padding: '0.5rem 1rem' }}
+                  >
+                    {testStatuses[activeGeminiModel]?.state === 'testing' ? <RefreshCw className="animate-spin" size={16} /> : 'Test Active'}
+                  </button>
+                </div>
+                
+                {testStatuses[activeGeminiModel] && (
+                  <div className={`text-xs p-2 rounded mt-1 ${testStatuses[activeGeminiModel].state === 'success' ? 'text-success' : 'text-error'}`} style={{ background: 'rgba(255, 255, 255, 0.02)' }}>
+                    {testStatuses[activeGeminiModel].state === 'testing' && 'Testing model connection...'}
+                    {testStatuses[activeGeminiModel].state === 'success' && `Online! Latency: ${testStatuses[activeGeminiModel].latency}s. Sample: "${testStatuses[activeGeminiModel].response_sample}"`}
+                    {testStatuses[activeGeminiModel].state === 'error' && `Offline/Error: ${testStatuses[activeGeminiModel].error}`}
+                  </div>
+                )}
+              </div>
+
+              {/* Models List Table */}
+              <div className="glass-panel p-4 flex flex-col gap-3">
+                <div className="flex justify-between items-center mb-1">
+                  <span className="text-sm font-semibold text-primary">Model Registry</span>
+                  <button 
+                    className="btn-primary text-xs" 
+                    style={{ padding: '0.35rem 0.75rem' }}
+                    onClick={() => setShowAddCustomModelModal(true)}
+                  >
+                    Add Model
+                  </button>
+                </div>
+
+                <div className="flex flex-col gap-2" style={{ maxHeight: '300px', overflowY: 'auto', paddingRight: '4px' }}>
+                  {geminiModels.map(model => {
+                    const status = testStatuses[model.name];
+                    return (
+                      <div key={model.name} className="flex flex-col gap-1 p-3 rounded" style={{ border: '1px solid var(--border-light)', background: 'rgba(255, 255, 255, 0.01)' }}>
+                        <div className="flex justify-between items-start">
+                          <div>
+                            <span className="text-sm font-semibold text-primary">{model.display_name}</span>
+                            <span className="text-xxs text-secondary block" style={{ fontSize: '0.7rem', wordBreak: 'break-all' }}>{model.name}</span>
+                          </div>
+                          
+                          <div className="flex gap-2 items-center">
+                            {/* Status Indicator light */}
+                            {status && (
+                              <span className={`status-dot ${status.state}`} title={status.state === 'success' ? 'Online' : status.state === 'error' ? 'Error' : 'Testing'}></span>
+                            )}
+                            
+                            <button 
+                              className="btn-secondary text-xxs" 
+                              style={{ padding: '0.2rem 0.5rem', fontSize: '0.7rem' }}
+                              onClick={() => testModelAvailability(model.name)}
+                              disabled={status?.state === 'testing'}
+                            >
+                              {status?.state === 'testing' ? 'Testing...' : 'Test'}
+                            </button>
+
+                            {model.is_custom && (
+                              <button 
+                                className="btn-secondary text-xxs"
+                                style={{ padding: '0.2rem 0.5rem', background: 'rgba(244, 63, 94, 0.1)', color: 'var(--accent-error)', borderColor: 'rgba(244, 63, 94, 0.2)' }}
+                                onClick={() => handleRemoveCustomModel(model.name)}
+                              >
+                                Delete
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <p className="text-xs text-muted mt-1 leading-normal">{model.description}</p>
+                        
+                        {status && status.state === 'error' && (
+                          <div className="text-xxs text-error mt-1" style={{ fontSize: '0.7rem' }}>Error: {status.error}</div>
+                        )}
+                        {status && status.state === 'success' && (
+                          <div className="text-xxs text-success mt-1" style={{ fontSize: '0.7rem' }}>Latency: {status.latency}s</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
         </section>
       </main>
 
@@ -1074,6 +1336,105 @@ export default function App() {
                 }}
               >
                 Apply Selected Tags
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ADD CUSTOM GEMINI MODEL MODAL */}
+      {showAddCustomModelModal && (
+        <div className="overlay">
+          <div className="modal glass-panel glass-panel-glow" style={{ maxWidth: '550px' }}>
+            <h3 className="details-header" style={{ marginBottom: '0.5rem' }}>Add Gemini Model</h3>
+            <p className="text-xs text-secondary mb-4">
+              Enter a model identifier manually (e.g. from Google GenAI) or select one from the public registry to test and add it to your dropdown.
+            </p>
+
+            {/* Manual input */}
+            <div className="glass-panel p-3 mb-4 flex flex-col gap-2">
+              <label className="text-xs font-semibold text-secondary">Manual Model Identifier</label>
+              <div className="flex gap-2">
+                <input 
+                  type="text" 
+                  className="detail-input flex-1"
+                  placeholder="e.g. models/gemini-2.0-pro-exp"
+                  value={customModelName}
+                  onChange={(e) => setCustomModelName(e.target.value)}
+                />
+                <button 
+                  className="btn-primary text-xs"
+                  onClick={() => handleAddCustomModel(customModelName)}
+                  style={{ padding: '0.5rem 1rem' }}
+                >
+                  Add Model
+                </button>
+              </div>
+            </div>
+
+            {/* Registry Search */}
+            <div className="flex flex-col gap-2 mb-2">
+              <div className="flex justify-between items-center">
+                <label className="text-xs font-semibold text-secondary">Search Available Models</label>
+                <input 
+                  type="text" 
+                  className="detail-input text-xs" 
+                  placeholder="Search models..." 
+                  style={{ padding: '0.25rem 0.5rem', width: '180px', height: '28px' }}
+                  value={registrySearchQuery}
+                  onChange={(e) => setRegistrySearchQuery(e.target.value)}
+                />
+              </div>
+              
+              <div style={{ maxHeight: '200px', overflowY: 'auto', border: '1px solid var(--border-light)', borderRadius: '8px', background: 'rgba(0, 0, 0, 0.2)' }}>
+                {geminiModels
+                  .filter(m => !m.is_custom) // exclude custom models from the registry selection
+                  .filter(m => m.name.toLowerCase().includes(registrySearchQuery.toLowerCase()) || m.display_name.toLowerCase().includes(registrySearchQuery.toLowerCase()))
+                  .map(model => {
+                    const status = testStatuses[model.name];
+                    return (
+                      <div key={model.name} className="flex justify-between items-center p-3 border-bottom" style={{ borderColor: 'var(--border-light)', borderBottom: '1px solid var(--border-light)' }}>
+                        <div style={{ flex: 1, marginRight: '1rem' }}>
+                          <div className="text-sm font-semibold text-primary">{model.display_name}</div>
+                          <div className="text-xxs text-secondary" style={{ fontSize: '0.65rem', wordBreak: 'break-all' }}>{model.name}</div>
+                        </div>
+                        <div className="flex gap-2 items-center">
+                          {status && (
+                            <span className={`status-dot ${status.state}`} title={status.state === 'success' ? 'Online' : 'Offline'}></span>
+                          )}
+                          <button 
+                            className="btn-secondary text-xxs"
+                            style={{ padding: '0.2rem 0.4rem', fontSize: '0.65rem' }}
+                            onClick={() => testModelAvailability(model.name)}
+                            disabled={status?.state === 'testing'}
+                          >
+                            {status?.state === 'testing' ? 'Testing...' : 'Test'}
+                          </button>
+                          
+                          <button 
+                            className="btn-primary text-xxs"
+                            style={{ padding: '0.2rem 0.4rem', fontSize: '0.65rem', background: 'linear-gradient(135deg, var(--accent-cyan), var(--accent-primary))', boxShadow: 'none' }}
+                            onClick={() => handleAddCustomModel(model.name)}
+                          >
+                            Add
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+
+            {/* Actions */}
+            <div className="flex justify-end gap-2 mt-4">
+              <button 
+                className="btn-secondary" 
+                onClick={() => {
+                  setShowAddCustomModelModal(false);
+                  setRegistrySearchQuery('');
+                }}
+              >
+                Close
               </button>
             </div>
           </div>

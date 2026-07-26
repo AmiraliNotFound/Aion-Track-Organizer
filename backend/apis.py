@@ -7,7 +7,7 @@ import requests
 import google.generativeai as genai
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
 
 # Setup Gemini API Key if available
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -408,7 +408,7 @@ def search_lyrics_fallback(title, artist):
         return None, f"LRCLIB search fallback failed: {str(e)}"
 
 
-def gemini_correct_compilation(title, artist, current_album):
+def gemini_correct_compilation(title, artist, current_album, model_name="gemini-1.5-flash"):
     """
     Utilizes Gemini API to find the original artist album or single for a song that was matched to a Various Artists compilation.
     """
@@ -431,7 +431,8 @@ def gemini_correct_compilation(title, artist, current_album):
     """
     
     try:
-        model = genai.GenerativeModel("gemini-1.5-flash")
+        # Use user-selected model
+        model = genai.GenerativeModel(model_name)
         response = model.generate_content(
             prompt,
             generation_config={"response_mime_type": "application/json"}
@@ -445,7 +446,7 @@ def gemini_correct_compilation(title, artist, current_album):
 
 # --- GEMINI FALLBACK METADATA SEARCH ---
 
-def gemini_extract_metadata(filename, folder_name="", file_tags=None):
+def gemini_extract_metadata(filename, folder_name="", file_tags=None, model_name="gemini-1.5-flash"):
     """
     Utilizes Gemini API to extract clean tags from a messy filename and directory name.
     """
@@ -469,7 +470,8 @@ def gemini_extract_metadata(filename, folder_name="", file_tags=None):
     """
     
     try:
-        model = genai.GenerativeModel("gemini-1.5-flash")
+        # Use user-selected model
+        model = genai.GenerativeModel(model_name)
         response = model.generate_content(
             prompt,
             generation_config={"response_mime_type": "application/json"}
