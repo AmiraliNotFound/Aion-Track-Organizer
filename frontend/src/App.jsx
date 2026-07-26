@@ -395,7 +395,7 @@ export default function App() {
     }
   };
 
-  const saveTags = async (metadata, coverUrl = null) => {
+  const saveTags = async (metadata, coverUrl = null, doOrganize = null, patternOverride = null) => {
     setIsSaving(true);
     showStatus('Writing tags and saving...', 'info');
     try {
@@ -403,8 +403,8 @@ export default function App() {
         file_path: selectedFile.file_path,
         metadata: metadata,
         cover_url: coverUrl || metadata.cover_url || null,
-        organize: organizeEnabled,
-        organize_pattern: organizePattern,
+        organize: doOrganize !== null ? doOrganize : organizeEnabled,
+        organize_pattern: patternOverride || organizePattern || "{artist} - {title}",
         output_directory: customOutDir || null
       };
 
@@ -1325,6 +1325,18 @@ export default function App() {
                   <input type="checkbox" defaultChecked id="diff-check-lyrics" />
                 </div>
               )}
+
+              {/* Physical File Renaming Preview */}
+              <div className="diff-row" style={{ background: 'rgba(91, 95, 199, 0.12)', borderRadius: '6px', margin: '0.4rem 0' }}>
+                <label style={{ color: 'var(--accent-cyan)', fontWeight: 600 }}>Rename File</label>
+                <span className="diff-value-old" style={{ fontSize: '0.8rem' }}>{selectedFile?.file_name}</span>
+                <span className="diff-value-new" style={{ color: 'var(--accent-success)', fontWeight: 600, fontSize: '0.8rem' }}>
+                  {proposedMeta.artist && proposedMeta.title
+                    ? `${proposedMeta.artist} - ${proposedMeta.title}.${selectedFile?.format?.toLowerCase() || 'mp3'}`
+                    : `${proposedMeta.title || selectedFile?.file_name}`}
+                </span>
+                <input type="checkbox" defaultChecked id="diff-check-rename_file" />
+              </div>
             </div>
 
             <div className="modal-actions">
@@ -1362,7 +1374,11 @@ export default function App() {
                   const coverCheck = document.getElementById('diff-check-cover_url');
                   const coverUrlToSave = (!coverCheck || coverCheck.checked) ? proposedMeta.cover_url : null;
 
-                  saveTags(mergedMeta, coverUrlToSave);
+                  // Apply check for physical file renaming
+                  const renameCheck = document.getElementById('diff-check-rename_file');
+                  const doRename = renameCheck ? renameCheck.checked : true;
+
+                  saveTags(mergedMeta, coverUrlToSave, doRename, "{artist} - {title}");
                 }}
               >
                 Apply Selected Tags
