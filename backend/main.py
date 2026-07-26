@@ -333,11 +333,14 @@ def identify_track(req: IdentifyRequest):
     print(" [TIER 7: Gemini AI Referee & Compilation Cleanup]")
     album_str = str(proposed_metadata.get("album", ""))
     album_artist_str = str(proposed_metadata.get("album_artist", ""))
+    title_str = str(proposed_metadata.get("title", ""))
+    
     is_compilation_or_bootleg = (
         album_artist_str == "Various Artists" or
         "various artists" in album_artist_str.lower() or
         "compilation" in album_str.lower() or
         "bootleg" in album_str.lower() or
+        ("live" in album_str.lower() and "live" not in title_str.lower()) or
         bool(re.match(r"^\d{4}-\d{2}-\d{2}", album_str))
     )
     

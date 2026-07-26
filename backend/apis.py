@@ -18,6 +18,14 @@ if GEMINI_API_KEY:
 # AcoustID public client ID (Users can override this in their .env)
 ACOUSTID_CLIENT_KEY = os.getenv("ACOUSTID_CLIENT_KEY", "8Wa5ZCcZ")
 
+def is_valid_key(key_str):
+    if not key_str or not isinstance(key_str, str):
+        return False
+    k = key_str.strip()
+    if not k or k.startswith("your_") or "here" in k or k == "None":
+        return False
+    return True
+
 # Tier 2 Credentials (Optional)
 SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID", "")
 SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET", "")
@@ -29,7 +37,7 @@ spotify_token_expires_at = 0
 
 def get_spotify_token():
     global spotify_access_token, spotify_token_expires_at
-    if not SPOTIFY_CLIENT_ID or not SPOTIFY_CLIENT_SECRET:
+    if not is_valid_key(SPOTIFY_CLIENT_ID) or not is_valid_key(SPOTIFY_CLIENT_SECRET):
         return None
         
     import time
@@ -38,10 +46,12 @@ def get_spotify_token():
         
     try:
         url = "https://accounts.spotify.com/api/token"
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
         resp = requests.post(
             url,
             data={"grant_type": "client_credentials"},
             auth=(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET),
+            headers=headers,
             timeout=10
         )
         if resp.status_code == 200:
@@ -49,16 +59,21 @@ def get_spotify_token():
             spotify_access_token = data.get("access_token")
             spotify_token_expires_at = time.time() + data.get("expires_in", 3600)
             return spotify_access_token
+        else:
+            print(f"Spotify token error {resp.status_code}: {resp.text}")
     except Exception as e:
         print(f"Spotify token request failed: {e}")
     return None
 
 def get_spotify_metadata(artist, title, album=""):
+    if not is_valid_key(SPOTIFY_CLIENT_ID) or not is_valid_key(SPOTIFY_CLIENT_SECRET):
+        return None, "Spotify credentials not configured in .env"
+        
     token = get_spotify_token()
     if not token:
-        return None, "Spotify credentials not configured"
+        return None, "Failed to authenticate with Spotify API"
         
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": "AionTrackOrganizer/1.0"}
     query = f'track:"{title}" artist:"{artist}"'
     url = f"https://api.spotify.com/v1/search?q={urllib.parse.quote(query)}&type=track&limit=5"
     
@@ -134,11 +149,16 @@ def get_spotify_metadata(artist, title, album=""):
         return None, f"Spotify fetch failed: {e}"
 
 def get_lastfm_tags(artist, title):
-    api_key = LASTFM_API_KEY or "b25b959554ed76058ac220b7b2e0a026"
-    url = f"http://ws.audioscrobbler.com/2.0/?method=track.gettoptags&artist={urllib.parse.quote(artist)}&track={urllib.parse.quote(title)}&api_key={api_key}&format=json"
+    api_key = LASTFM_API_KEY if is_valid_key(LASTFM_API_KEY) else "b25b959554ed76058ac220b7b2e0a026"
+    url = f"https://ws.audioscrobbler.com/2.0/?method=track.gettoptags&artist={urllib.parse.quote(artist)}&track={urllib.parse.quote(title)}&api_key={api_key}&format=json"
+    headers = {"User-Agent": "AionTrackOrganizer/1.0"}
     
     try:
-        resp = requests.get(url, timeout=6)
+        try:
+            resp = requests.get(url, headers=headers, timeout=6)
+        except requests.exceptions.SSLError:
+            resp = requests.get(url, headers=headers, timeout=6, verify=False)
+            
         if resp.status_code != 200:
             return None, f"Last.fm error: {resp.status_code}"
             
@@ -157,8 +177,12 @@ def get_lastfm_tags(artist, title):
         if clean_tags:
             return ", ".join(clean_tags), None
             
-        url_art = f"http://ws.audioscrobbler.com/2.0/?method=artist.gettoptags&artist={urllib.parse.quote(artist)}&api_key={api_key}&format=json"
-        resp_art = requests.get(url_art, timeout=6)
+        url_art = f"https://ws.audioscrobbler.com/2.0/?method=artist.gettoptags&artist={urllib.parse.quote(artist)}&api_key={api_key}&format=json"
+        try:
+            resp_art = requests.get(url_art, headers=headers, timeout=6)
+        except requests.exceptions.SSLError:
+            resp_art = requests.get(url_art, headers=headers, timeout=6, verify=False)
+            
         if resp_art.status_code == 200:
             art_tags = resp_art.json().get("toptags", {}).get("tag", [])
             for t in art_tags:
@@ -173,8 +197,8 @@ def get_lastfm_tags(artist, title):
         return None, f"Last.fm fetch failed: {e}"
 
 def search_discogs_master(artist, title):
-    if not DISCOGS_TOKEN:
-        return None, "Discogs token missing"
+    if not is_valid_key(DISCOGS_TOKEN):
+        return None, "Discogs token not configured in .env"
         
     headers = {
         "User-Agent": "AionTrackOrganizer/1.0",
@@ -580,7 +604,7 @@ def download_image_bytes(url):
 
 def get_lyrics(title, artist, album="", duration=0):
     """
-    Queries LRCLIB for plain and synchronized lyrics.
+    Queries LRCLIB for synced (.lrc) and plain lyrics.
     """
     url = "https://lrclib.net/api/get"
     params = {
@@ -592,22 +616,31 @@ def get_lyrics(title, artist, album="", duration=0):
     if duration > 0:
         params["duration"] = int(duration)
         
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        
     try:
-        resp = requests.get(url, params=params, timeout=10)
+        try:
+            resp = requests.get(url, params=params, headers=headers, timeout=10)
+        except requests.exceptions.SSLError:
+            resp = requests.get(url, params=params, headers=headers, timeout=10, verify=False)
+            
         if resp.status_code == 404:
-            # Fallback to search endpoint
             return search_lyrics_fallback(title, artist)
         elif resp.status_code != 200:
             return None, f"LRCLIB API returned status {resp.status_code}"
             
         data = resp.json()
+        if data.get("instrumental"):
+            return {"lyrics": "", "synced_lyrics": "", "instrumental": True}, None
+            
         return {
             "lyrics": data.get("plainLyrics", ""),
-            "synced_lyrics": data.get("syncedLyrics", "")
+            "synced_lyrics": data.get("syncedLyrics", ""),
+            "instrumental": False
         }, None
-                
-    except Exception as e:
-        return None, f"LRCLIB query failed: {str(e)}"
+                 
+    except Exception:
+        return search_lyrics_fallback(title, artist)
 
 
 def search_lyrics_fallback(title, artist):
@@ -617,50 +650,57 @@ def search_lyrics_fallback(title, artist):
     query = f"{artist} - {title}"
     url = "https://lrclib.net/api/search"
     params = {"q": query}
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     
     try:
-        resp = requests.get(url, params=params, timeout=10)
+        try:
+            resp = requests.get(url, params=params, headers=headers, timeout=10)
+        except requests.exceptions.SSLError:
+            resp = requests.get(url, params=params, headers=headers, timeout=10, verify=False)
+            
         if resp.status_code != 200:
-            return None, f"LRCLIB search error: {resp.status_code}"
+            return {"lyrics": "", "synced_lyrics": ""}, None
             
         results = resp.json()
         if not results:
             return {"lyrics": "", "synced_lyrics": ""}, None
             
-        # Pick the first result that has lyrics
         best_match = results[0]
+        if best_match.get("instrumental"):
+            return {"lyrics": "", "synced_lyrics": "", "instrumental": True}, None
+            
         return {
             "lyrics": best_match.get("plainLyrics", ""),
-            "synced_lyrics": best_match.get("syncedLyrics", "")
+            "synced_lyrics": best_match.get("syncedLyrics", ""),
+            "instrumental": False
         }, None
-    except Exception as e:
-        return None, f"LRCLIB search fallback failed: {str(e)}"
+    except Exception:
+        return {"lyrics": "", "synced_lyrics": ""}, None
 
 
 def gemini_correct_compilation(title, artist, current_album, model_name="gemini-1.5-flash"):
     """
-    Utilizes Gemini API to find the original artist album or single for a song that was matched to a Various Artists compilation.
+    Utilizes Gemini API to find the original artist studio album for a song matched to a compilation/live release.
     """
     if not GEMINI_API_KEY:
         return None
         
     prompt = f"""
-    You are an expert music archivist. The song "{title}" by "{artist}" was matched to the compilation album "{current_album}".
-    However, I want the artist's original album or single release instead of the compilation.
+    You are an expert music archivist. The song "{title}" by "{artist}" was matched to the live or compilation album "{current_album}".
+    However, I want the artist's original studio album or single release instead of the live album/compilation.
     
-    Please find the original album name, album artist, release year, and genre for this song.
+    Please find the original studio album name, album artist, release year, and genre for this song.
     
     Respond ONLY with a valid JSON object containing these keys:
-    - 'album': the name of the original album or single (e.g. 'The Evergreen - Single' or 'Silver and Gold')
-    - 'album_artist': the name of the album artist (e.g. 'Mree')
-    - 'year': the original release year (e.g. '2016')
-    - 'genre': the genre (e.g. 'Singer-Songwriter')
+    - 'album': the name of the original studio album or single (e.g. 'Emotion & Commotion')
+    - 'album_artist': the name of the album artist (e.g. 'Jeff Beck')
+    - 'year': the original release year (e.g. '2010')
+    - 'genre': the genre (e.g. 'Rock' or 'Jazz Fusion')
     
     Do not write any markdown styling, formatting, or extra text. Just the raw JSON.
     """
     
     try:
-        # Use user-selected model
         model = genai.GenerativeModel(model_name)
         response = model.generate_content(
             prompt,
