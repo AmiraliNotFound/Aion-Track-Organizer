@@ -49,7 +49,7 @@ app.add_middleware(
 
 
 # --- GLOBAL APP STATE ---
-ACTIVE_GEMINI_MODEL = "gemini-1.5-flash"
+ACTIVE_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "models/gemini-2.5-flash")
 
 
 
@@ -495,6 +495,25 @@ def gemini_extract_endpoint(req: GeminiRequest):
     return {"success": True, "metadata": metadata}
 
 
+def save_model_to_env(model_name):
+    env_path = os.path.join(os.path.dirname(__file__), ".env")
+    lines = []
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+    new_lines = []
+    found = False
+    for line in lines:
+        if line.startswith("GEMINI_MODEL="):
+            new_lines.append(f"GEMINI_MODEL={model_name}\n")
+            found = True
+        else:
+            new_lines.append(line)
+    if not found:
+        new_lines.append(f"\nGEMINI_MODEL={model_name}\n")
+    with open(env_path, "w", encoding="utf-8") as f:
+        f.writelines(new_lines)
+
 @app.get("/api/gemini/config")
 def get_gemini_config():
     return {"active_model": ACTIVE_GEMINI_MODEL}
@@ -504,6 +523,10 @@ def get_gemini_config():
 def set_gemini_config(req: GeminiConfigRequest):
     global ACTIVE_GEMINI_MODEL
     ACTIVE_GEMINI_MODEL = req.active_model
+    try:
+        save_model_to_env(req.active_model)
+    except Exception as e:
+        print(f"Failed to persist GEMINI_MODEL to .env: {e}")
     return {"success": True, "active_model": ACTIVE_GEMINI_MODEL}
 
 
@@ -514,27 +537,21 @@ def list_gemini_models():
     
     fallback_models = [
         {
-            "name": "models/gemini-1.5-flash",
-            "display_name": "Gemini 1.5 Flash (Recommended)",
-            "description": "Fast, lightweight model for general tasks and quick filename metadata extraction.",
+            "name": "models/gemini-2.5-flash",
+            "display_name": "Gemini 2.5 Flash",
+            "description": "Next-gen fast, highly accurate model for music metadata analysis.",
             "supported": True
         },
         {
-            "name": "models/gemini-1.5-flash-8b",
-            "display_name": "Gemini 1.5 Flash 8B",
-            "description": "High-speed, cost-efficient model for simpler, high-volume classification.",
+            "name": "models/gemini-1.5-flash",
+            "display_name": "Gemini 1.5 Flash",
+            "description": "Fast, lightweight model for general tasks and quick filename metadata extraction.",
             "supported": True
         },
         {
             "name": "models/gemini-1.5-pro",
             "display_name": "Gemini 1.5 Pro",
             "description": "Highly capable model for complex reasoning and advanced tag extraction.",
-            "supported": True
-        },
-        {
-            "name": "models/gemini-2.0-flash-exp",
-            "display_name": "Gemini 2.0 Flash (Experimental)",
-            "description": "Next-generation fast experimental model with enhanced reasoning capability.",
             "supported": True
         }
     ]
@@ -543,10 +560,8 @@ def list_gemini_models():
         return {"success": False, "error": "API Key is missing", "models": fallback_models, "api_key_status": "missing"}
         
     try:
-        # Retrieve models from Google AI API
         api_models = []
         for m in genai.list_models():
-            # Filter only generation models (exclude embeddings, etc.)
             if "generateContent" in m.supported_generation_methods:
                 api_models.append({
                     "name": m.name,
@@ -557,8 +572,16 @@ def list_gemini_models():
         
         if not api_models:
             return {"success": True, "models": fallback_models, "api_key_status": "configured"}
+
+        # Deduplicate models by name
+        dedup_models = []
+        seen_names = set()
+        for m in api_models:
+            if m["name"] not in seen_names:
+                seen_names.add(m["name"])
+                dedup_models.append(m)
             
-        return {"success": True, "models": api_models, "api_key_status": "configured"}
+        return {"success": True, "models": dedup_models, "api_key_status": "configured"}
     except Exception as e:
         print(f"Failed to fetch models from API: {str(e)}")
         return {"success": False, "error": str(e), "models": fallback_models, "api_key_status": "configured_but_failed"}
