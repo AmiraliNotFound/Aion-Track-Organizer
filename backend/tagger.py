@@ -373,15 +373,8 @@ def write_tags(file_path, tag_data, cover_bytes=None, cover_mime=None):
             else:
                 tags.save(file_path)
 
-        # If user wants a sidecar LRC file, write it as well
-        if tag_data.get("synced_lyrics"):
-            lrc_path = os.path.splitext(file_path)[0] + ".lrc"
-            try:
-                with open(lrc_path, "w", encoding="utf-8") as f:
-                    f.write(tag_data["synced_lyrics"])
-            except Exception as e:
-                print(f"Failed to write external LRC file {lrc_path}: {e}")
-                
+
+
         return True
     except Exception as e:
         print(f"Error writing tags to {file_path}: {e}")
