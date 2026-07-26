@@ -218,15 +218,22 @@ def identify_track(req: IdentifyRequest):
         "sources_used": sources_used
     }
 
+    print("\n" + "="*80)
+    print(f" 🎵 [IDENTIFY ENGINE] Processing File: '{file_name}'")
+    print("="*80)
+
     # Step 1: Acoustic Fingerprinting & MusicBrainz Primary Lookup
+    print(" [TIER 1: AcoustID & Waveform Fingerprinting]")
     found_via_fingerprint = False
     fingerprint_data, err = generate_fingerprint(file_path)
     if fingerprint_data:
         duration = fingerprint_data["duration"]
         fingerprint = fingerprint_data["fingerprint"]
+        print(f"   ↳ Generated Chromaprint fingerprint (Duration: {duration}s).")
         matches, lookup_err = lookup_acoustid(duration, fingerprint)
         if matches and len(matches) > 0 and matches[0]["score"] > 0.6:
             best_match = matches[0]
+            print(f"   ↳ AcoustID Match Found! Score: {best_match['score']:.2f} | Title: '{best_match['title']}'")
             mb_rec, mb_err = get_musicbrainz_recording_details(best_match["mbid"])
             if mb_rec:
                 proposed_metadata.update(mb_rec)
@@ -234,10 +241,17 @@ def identify_track(req: IdentifyRequest):
                 sources_used.append("AcoustID")
                 sources_used.append("MusicBrainz")
                 harvested["musicbrainz"] = mb_rec
+                print(f"   ↳ MusicBrainz Details: Album='{mb_rec.get('album')}', Artist='{mb_rec.get('artist')}'")
+        else:
+            print("   ↳ AcoustID lookup returned no high-confidence match.")
+    else:
+        print(f"   ↳ Fingerprint generation skipped/failed: {err}")
 
-    # Step 2: MusicBrainz Text Search (if fingerprint failed or manual query provided)
+    # Step 2: MusicBrainz Text Search Fallback
     if req.query or not found_via_fingerprint:
+        print(" [TIER 2: MusicBrainz Text Search Engine]")
         query_str = req.query or (f"artist:\"{existing_tags['artist']}\" AND recording:\"{existing_tags['title']}\"" if existing_tags.get("artist") and existing_tags.get("title") else os.path.splitext(file_name)[0])
+        print(f"   ↳ Executing search query: '{query_str}'")
         search_results, _ = search_musicbrainz_text(query_str)
         if search_results and len(search_results) > 0:
             mb_rec, _ = get_musicbrainz_recording_details(search_results[0]["mbid"])
@@ -246,8 +260,12 @@ def identify_track(req: IdentifyRequest):
                 if "MusicBrainz" not in sources_used:
                     sources_used.append("MusicBrainz")
                 harvested["musicbrainz"] = mb_rec
+                print(f"   ↳ MusicBrainz Match: Album='{mb_rec.get('album')}', Year='{mb_rec.get('year')}'")
+        else:
+            print("   ↳ MusicBrainz text search returned no results.")
 
-    # Step 3: Spotify Web API Integration (Studio Albums, 640x640 Artwork, BPM & Key)
+    # Step 3: Spotify Web API Integration
+    print(" [TIER 3: Spotify Web API (Commercial Catalog, Artwork, BPM, Key)]")
     sp_artist = proposed_metadata.get("artist") or existing_tags.get("artist")
     sp_title = proposed_metadata.get("title") or existing_tags.get("title")
     if sp_artist and sp_title:
@@ -256,7 +274,6 @@ def identify_track(req: IdentifyRequest):
             sources_used.append("Spotify")
             harvested["spotify"] = sp_meta
             
-            # Prefer Spotify studio album over bootlegs
             if sp_meta.get("album") and (not proposed_metadata.get("album") or re.match(r"^\d{4}-\d{2}-\d{2}", str(proposed_metadata.get("album"))) or "bootleg" in str(proposed_metadata.get("album")).lower()):
                 proposed_metadata["album"] = sp_meta["album"]
                 proposed_metadata["album_artist"] = sp_meta.get("album_artist") or sp_artist
@@ -267,18 +284,28 @@ def identify_track(req: IdentifyRequest):
                 proposed_metadata["bpm"] = sp_meta["bpm"]
             if sp_meta.get("key"):
                 proposed_metadata["key"] = sp_meta["key"]
+            print(f"   ↳ Spotify Match: Album='{sp_meta.get('album')}' | BPM={sp_meta.get('bpm')} | Key='{sp_meta.get('key')}' | Cover Art=640x640 CDN")
+        else:
+            print(f"   ↳ Spotify skipped/no match: {sp_err}")
+    else:
+        print("   ↳ Skipped Spotify lookup (insufficient title/artist).")
 
-    # Step 4: Last.fm Community Genre Engine (Eliminates <empty> Genre)
+    # Step 4: Last.fm Community Tags
+    print(" [TIER 4: Last.fm Community Genre Engine]")
     if sp_artist and sp_title:
-        lfm_genres, _ = get_lastfm_tags(sp_artist, sp_title)
+        lfm_genres, lfm_err = get_lastfm_tags(sp_artist, sp_title)
         if lfm_genres:
             sources_used.append("Last.fm")
             harvested["lastfm_genre"] = lfm_genres
             proposed_metadata["genre"] = lfm_genres
+            print(f"   ↳ Last.fm Tags Found: '{lfm_genres}'")
+        else:
+            print(f"   ↳ Last.fm query result: {lfm_err or 'No tags'}")
 
-    # Step 5: Discogs Master Release Fallback
+    # Step 5: Discogs Master Release
+    print(" [TIER 5: Discogs Master Release Fallback]")
     if sp_artist and sp_title and (not proposed_metadata.get("year") or not proposed_metadata.get("cover_url")):
-        discogs_data, _ = search_discogs_master(sp_artist, sp_title)
+        discogs_data, disc_err = search_discogs_master(sp_artist, sp_title)
         if discogs_data:
             sources_used.append("Discogs")
             harvested["discogs"] = discogs_data
@@ -288,14 +315,22 @@ def identify_track(req: IdentifyRequest):
                 proposed_metadata["cover_url"] = discogs_data["cover_url"]
             if not proposed_metadata.get("genre") and discogs_data.get("genre"):
                 proposed_metadata["genre"] = discogs_data["genre"]
+            print(f"   ↳ Discogs Match: Master Year='{discogs_data.get('year')}' | Genre='{discogs_data.get('genre')}'")
+        else:
+            print(f"   ↳ Discogs skipped/no match: {disc_err}")
+    else:
+        print("   ↳ Discogs skipped (metadata complete or token omitted).")
 
-    # Step 6: Cover Art Archive Fallback (if Spotify / Discogs didn't supply artwork)
+    # Step 6: Cover Art Archive Fallback
     if not proposed_metadata.get("cover_url") and proposed_metadata.get("release_id"):
+        print(" [TIER 6: Cover Art Archive Lookup]")
         cover_url, _ = get_cover_art_url(proposed_metadata["release_id"])
         if cover_url:
             proposed_metadata["cover_url"] = cover_url
+            print("   ↳ Cover Art Archive: Image URL retrieved.")
 
-    # Step 7: Bootleg / Compilation Correction & Gemini AI Referee
+    # Step 7: Bootleg / Compilation & Gemini AI Referee
+    print(" [TIER 7: Gemini AI Referee & Compilation Cleanup]")
     album_str = str(proposed_metadata.get("album", ""))
     album_artist_str = str(proposed_metadata.get("album_artist", ""))
     is_compilation_or_bootleg = (
@@ -307,6 +342,7 @@ def identify_track(req: IdentifyRequest):
     )
     
     if (is_compilation_or_bootleg or not proposed_metadata.get("genre")) and proposed_metadata.get("title") and proposed_metadata.get("artist"):
+        print(f"   ↳ Triggering Gemini AI referee for album/genre cleanup...")
         gemini_fix = gemini_correct_compilation(
             proposed_metadata["title"],
             proposed_metadata["artist"],
@@ -322,15 +358,31 @@ def identify_track(req: IdentifyRequest):
                 proposed_metadata["year"] = str(gemini_fix["year"])
             if gemini_fix.get("genre") and not proposed_metadata.get("genre"):
                 proposed_metadata["genre"] = gemini_fix["genre"]
+            print(f"   ↳ Gemini Referee Corrected: Album='{proposed_metadata.get('album')}', Genre='{proposed_metadata.get('genre')}'")
 
     # Step 8: LRCLIB Synced Lyrics
+    print(" [TIER 8: LRCLIB Lyrics Retrieval]")
     dur = fingerprint_data.get("duration", 0) if fingerprint_data else 0
     if proposed_metadata.get("title") and proposed_metadata.get("artist"):
-        lyrics_data, _ = get_lyrics(proposed_metadata["title"], proposed_metadata["artist"], proposed_metadata.get("album", ""), dur)
+        lyrics_data, lyr_err = get_lyrics(proposed_metadata["title"], proposed_metadata["artist"], proposed_metadata.get("album", ""), dur)
         if lyrics_data and (lyrics_data.get("lyrics") or lyrics_data.get("synced_lyrics")):
             sources_used.append("LRCLIB")
             proposed_metadata["lyrics"] = lyrics_data.get("lyrics") or ""
             proposed_metadata["synced_lyrics"] = lyrics_data.get("synced_lyrics") or ""
+            print(f"   ↳ LRCLIB Lyrics Found! (Synced LRC: {bool(lyrics_data.get('synced_lyrics'))})")
+        else:
+            print(f"   ↳ LRCLIB query result: {lyr_err or 'No lyrics found'}")
+
+    print("-" * 80)
+    print(" ✅ [CONSENSUS COMPLETE] Consolidated Metadata:")
+    print(f"   • Title:        {proposed_metadata.get('title')}")
+    print(f"   • Artist:       {proposed_metadata.get('artist')}")
+    print(f"   • Album:        {proposed_metadata.get('album')}")
+    print(f"   • Year:         {proposed_metadata.get('year')}")
+    print(f"   • Genre:        {proposed_metadata.get('genre')}")
+    print(f"   • BPM / Key:    {proposed_metadata.get('bpm')} / {proposed_metadata.get('key')}")
+    print(f"   • Sources Used: {', '.join(sources_used)}")
+    print("=" * 80 + "\n")
 
     proposed_metadata["sources_used"] = sources_used
     return {"success": True, "metadata": proposed_metadata, "method": "tiered_consensus"}
