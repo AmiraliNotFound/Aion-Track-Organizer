@@ -1,0 +1,882 @@
+import React, { useState, useEffect } from 'react';
+import { 
+  FolderOpen, 
+  Search, 
+  Save, 
+  RefreshCw, 
+  Music, 
+  FileAudio, 
+  FileText, 
+  Image as ImageIcon, 
+  Check, 
+  AlertTriangle, 
+  Play, 
+  Settings, 
+  Sparkles, 
+  ArrowRight,
+  TrendingUp,
+  Cpu,
+  Trash2
+} from 'lucide-react';
+
+const API_BASE = 'http://localhost:8000/api';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState('organizer');
+  const [scanPath, setScanPath] = useState('');
+  const [files, setFiles] = useState([]);
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [isScanning, setIsScanning] = useState(false);
+  const [isIdentifying, setIsIdentifying] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  
+  // Tag editor forms
+  const [editedMeta, setEditedMeta] = useState(null);
+  const [manualSearchQuery, setManualSearchQuery] = useState('');
+  const [lyricsTab, setLyricsTab] = useState('plain');
+  const [statusMessage, setStatusMessage] = useState({ type: '', text: '' });
+  
+  // Organization Options
+  const [organizeEnabled, setOrganizeEnabled] = useState(false);
+  const [organizePattern, setOrganizePattern] = useState('{artist}/{album} ({year})/{track_number:02d} - {title}');
+  const [customOutDir, setCustomOutDir] = useState('');
+
+  // Diff Modal
+  const [showDiffModal, setShowDiffModal] = useState(false);
+  const [originalMeta, setOriginalMeta] = useState(null);
+  const [proposedMeta, setProposedMeta] = useState(null);
+
+  // Transcoder State
+  const [selectedTranscodeFiles, setSelectedTranscodeFiles] = useState([]);
+  const [targetFormat, setTargetFormat] = useState('mp3');
+  const [targetBitrate, setTargetBitrate] = useState('320k');
+  const [deleteSource, setDeleteSource] = useState(false);
+  const [transcodeProgress, setTranscodeProgress] = useState({});
+
+  // Gemini State
+  const [geminiChat, setGeminiChat] = useState([
+    { role: 'model', text: 'Hello! I am your AI Music Assistant. If you have files with very messy names, you can ask me to help parse them, or type queries here.' }
+  ]);
+  const [geminiInput, setGeminiInput] = useState('');
+  const [isGeminiLoading, setIsGeminiLoading] = useState(false);
+
+  // Scan directory on load if path exists in localstorage
+  useEffect(() => {
+    const savedPath = localStorage.getItem('scanPath');
+    if (savedPath) {
+      setScanPath(savedPath);
+      performScan(savedPath);
+    }
+  }, []);
+
+  const showStatus = (text, type = 'info') => {
+    setStatusMessage({ type, text });
+    setTimeout(() => setStatusMessage({ type: '', text: '' }), 5000);
+  };
+
+  const performScan = async (path) => {
+    if (!path) return;
+    setIsScanning(true);
+    showStatus('Scanning directory...', 'info');
+    try {
+      const res = await fetch(`${API_BASE}/scan?path=${encodeURIComponent(path)}`);
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setFiles(data.files);
+        localStorage.setItem('scanPath', path);
+        showStatus(`Scanned ${data.files.length} audio files successfully`, 'success');
+      } else {
+        showStatus(data.detail || 'Failed to scan directory', 'error');
+      }
+    } catch (err) {
+      showStatus('Failed to connect to backend api', 'error');
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  const handleSelectFile = (file) => {
+    setSelectedFile(file);
+    setEditedMeta({ ...file.tags });
+    setManualSearchQuery('');
+  };
+
+  const handleFieldChange = (key, value) => {
+    setEditedMeta(prev => ({
+      ...prev,
+      [key]: value
+    }));
+  };
+
+  const autoIdentify = async (file, forceQuery = null) => {
+    setIsIdentifying(true);
+    showStatus(`Identifying track: ${file.file_name}...`, 'info');
+    try {
+      const payload = { file_path: file.file_path };
+      if (forceQuery) {
+        payload.query = forceQuery;
+      }
+      
+      const res = await fetch(`${API_BASE}/identify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      
+      if (res.ok && data.success) {
+        setOriginalMeta({ ...file.tags });
+        setProposedMeta(data.metadata);
+        setShowDiffModal(true);
+        showStatus('Track identified. Review changes before saving.', 'success');
+      } else {
+        showStatus(data.detail || 'Could not identify track', 'error');
+      }
+    } catch (err) {
+      showStatus('Connection to api failed', 'error');
+    } finally {
+      setIsIdentifying(false);
+    }
+  };
+
+  const saveTags = async (metadata, coverUrl = null) => {
+    setIsSaving(true);
+    showStatus('Writing tags and saving...', 'info');
+    try {
+      const payload = {
+        file_path: selectedFile.file_path,
+        metadata: metadata,
+        cover_url: coverUrl || metadata.cover_url || null,
+        organize: organizeEnabled,
+        organize_pattern: organizePattern,
+        output_directory: customOutDir || null
+      };
+
+      const res = await fetch(`${API_BASE}/write-tags`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+
+      if (res.ok && data.success) {
+        showStatus('Tags saved successfully!', 'success');
+        setShowDiffModal(false);
+        // Refresh scanned files
+        performScan(scanPath);
+        // Clear selection or update local selection
+        setSelectedFile(null);
+        setEditedMeta(null);
+      } else {
+        showStatus(data.detail || 'Failed to save tags', 'error');
+      }
+    } catch (err) {
+      showStatus('Connection failed', 'error');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // Synced Lyrics Helper
+  const parseLrcText = (lrcText) => {
+    if (!lrcText) return [];
+    const lines = lrcText.split('\n');
+    const syncPoints = [];
+    const pattern = /\[(\d+):(\d+)\.(\d+)\](.*)/;
+    
+    for (let line of lines) {
+      const match = pattern.exec(line.trim());
+      if (match) {
+        const mins = parseInt(match[1]);
+        const secs = parseInt(match[2]);
+        const cs = parseInt(match[3]);
+        const text = match[4].trim();
+        syncPoints.push({
+          time: `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}.${cs.toString().padStart(2, '0')}`,
+          text
+        });
+      }
+    }
+    return syncPoints;
+  };
+
+  // Format Converters
+  const handleToggleTranscodeSelect = (filePath) => {
+    setSelectedTranscodeFiles(prev => 
+      prev.includes(filePath) 
+        ? prev.filter(f => f !== filePath)
+        : [...prev, filePath]
+    );
+  };
+
+  const handleTranscodeBatch = async () => {
+    if (selectedTranscodeFiles.length === 0) {
+      showStatus('Please select files to convert', 'warning');
+      return;
+    }
+
+    showStatus(`Starting conversion of ${selectedTranscodeFiles.length} file(s)...`, 'info');
+    
+    for (const filePath of selectedTranscodeFiles) {
+      setTranscodeProgress(prev => ({ ...prev, [filePath]: 'converting' }));
+      try {
+        const res = await fetch(`${API_BASE}/convert`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            file_path: filePath,
+            target_format: targetFormat,
+            bitrate: targetBitrate,
+            delete_source: deleteSource
+          })
+        });
+        
+        if (res.ok) {
+          setTranscodeProgress(prev => ({ ...prev, [filePath]: 'done' }));
+        } else {
+          setTranscodeProgress(prev => ({ ...prev, [filePath]: 'failed' }));
+        }
+      } catch (err) {
+        setTranscodeProgress(prev => ({ ...prev, [filePath]: 'failed' }));
+      }
+    }
+    showStatus('Batch transcoding completed!', 'success');
+    performScan(scanPath);
+    setSelectedTranscodeFiles([]);
+  };
+
+  // Gemini chat handles
+  const handleGeminiSend = async () => {
+    if (!geminiInput.trim()) return;
+    const userMsg = geminiInput;
+    setGeminiChat(prev => [...prev, { role: 'user', text: userMsg }]);
+    setGeminiInput('');
+    setIsGeminiLoading(true);
+    
+    try {
+      // If user input is referencing a file or wants file extraction
+      let prompt = userMsg;
+      if (selectedFile) {
+        prompt += `\n(Context: Currently selected file is "${selectedFile.file_name}" inside directory "${scanPath}". It contains tags: ${JSON.stringify(selectedFile.tags)})`;
+      }
+      
+      const res = await fetch(`${API_BASE}/gemini-extract`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_path: selectedFile?.file_path || files[0]?.file_path,
+          folder_name: scanPath
+        })
+      });
+      const data = await res.json();
+      
+      if (res.ok && data.success) {
+        const extracted = data.metadata;
+        const answer = `I parsed the file details using my models. Here is what I extracted:\n\n` +
+          `• Title: ${extracted.title}\n` +
+          `• Artist: ${extracted.artist}\n` +
+          `• Album: ${extracted.album}\n` +
+          `• Year: ${extracted.year}\n` +
+          `• Genre: ${extracted.genre}\n\n` +
+          `Would you like to apply these tags to the file?`;
+          
+        setGeminiChat(prev => [...prev, { role: 'model', text: answer, proposedTags: extracted }]);
+      } else {
+        // Mock a general text response if no file was loaded
+        setGeminiChat(prev => [...prev, { role: 'model', text: "I'm connected to the local API. Select a track in the Organizer and click 'Ask Gemini' to extract details!" }]);
+      }
+    } catch (err) {
+      setGeminiChat(prev => [...prev, { role: 'model', text: 'Error interacting with Gemini API. Check your GEMINI_API_KEY in the backend .env.' }]);
+    } finally {
+      setIsGeminiLoading(false);
+    }
+  };
+
+  return (
+    <div className="app-container">
+      {/* HEADER BAR */}
+      <header className="header">
+        <div className="logo">
+          AION <span className="logo-sub">TRACK ARCHIVE ORGANIZER</span>
+        </div>
+        
+        <nav className="nav-tabs">
+          <button 
+            className={`nav-tab ${activeTab === 'organizer' ? 'active' : ''}`}
+            onClick={() => setActiveTab('organizer')}
+          >
+            <Music size={16} /> Organizer
+          </button>
+          <button 
+            className={`nav-tab ${activeTab === 'transcoder' ? 'active' : ''}`}
+            onClick={() => setActiveTab('transcoder')}
+          >
+            <FileAudio size={16} /> Transcoder
+          </button>
+          <button 
+            className={`nav-tab ${activeTab === 'gemini' ? 'active' : ''}`}
+            onClick={() => setActiveTab('gemini')}
+          >
+            <Sparkles size={16} /> Gemini Assistant
+          </button>
+        </nav>
+
+        <div className="flex items-center gap-2">
+          {statusMessage.text && (
+            <div className={`badge ${
+              statusMessage.type === 'success' ? 'badge-identified' : 
+              statusMessage.type === 'error' ? 'badge-unidentified' : 'badge-lyrics'
+            }`}>
+              {statusMessage.text}
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* WORKSPACE AREA */}
+      <main className="main-workspace">
+        
+        {/* LEFT PANEL - LIBRARY SCANNER & LIST */}
+        <section className="left-panel">
+          
+          {/* Scanner Path Input */}
+          <div className="glass-panel scanner-bar">
+            <FolderOpen size={20} className="text-muted" />
+            <input 
+              type="text" 
+              className="input-text"
+              placeholder="Enter absolute directory path (e.g. C:\Users\Username\Downloads)"
+              value={scanPath}
+              onChange={(e) => setScanPath(e.target.value)}
+            />
+            <button 
+              className="btn-primary"
+              disabled={isScanning}
+              onClick={() => performScan(scanPath)}
+            >
+              {isScanning ? <RefreshCw className="animate-spin" size={16} /> : <Search size={16} />}
+              {isScanning ? 'Scanning...' : 'Scan Directory'}
+            </button>
+          </div>
+
+          {/* Scanned Tracks List */}
+          <div className="glass-panel file-list-container">
+            {files.length === 0 ? (
+              <div className="text-center p-4 text-muted">
+                <Music size={48} className="mb-4 text-muted mx-auto" />
+                <p>No audio files loaded. Input a directory path and scan to get started.</p>
+              </div>
+            ) : (
+              <div>
+                <div className="table-header">
+                  <span>File Name</span>
+                  <span>Size</span>
+                  <span>Format</span>
+                  <span>Tags Info</span>
+                  <span>Action</span>
+                </div>
+                
+                {files.map((file) => (
+                  <div 
+                    key={file.file_path} 
+                    className={`file-row ${selectedFile?.file_path === file.file_path ? 'selected' : ''}`}
+                    onClick={() => handleSelectFile(file)}
+                  >
+                    <div className="file-name-cell">
+                      <span>{file.file_name}</span>
+                      <span className="file-path-sub">{file.file_path}</span>
+                    </div>
+                    
+                    <span>{file.file_size_mb} MB</span>
+                    
+                    <span>
+                      <span className="badge badge-lyrics">{file.format}</span>
+                    </span>
+                    
+                    <div className="flex gap-2">
+                      {file.tags.title ? (
+                        <span className="badge badge-identified">Identified</span>
+                      ) : (
+                        <span className="badge badge-unidentified">Missing Tags</span>
+                      )}
+                      
+                      {file.tags.synced_lyrics ? (
+                        <span className="badge badge-lyrics">Synced Lyrics</span>
+                      ) : file.tags.lyrics ? (
+                        <span className="badge badge-no-lyrics">Plain Lyrics</span>
+                      ) : null}
+                    </div>
+
+                    <div onClick={(e) => e.stopPropagation()}>
+                      <button 
+                        className="btn-secondary text-xs"
+                        style={{ padding: '0.25rem 0.5rem' }}
+                        onClick={() => autoIdentify(file)}
+                      >
+                        Auto Match
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* RIGHT PANEL - DETAIL EDITOR OR TAB CONTENT */}
+        <section className="right-panel glass-panel">
+          
+          {activeTab === 'organizer' && (
+            selectedFile ? (
+              <div>
+                <div className="details-header">
+                  <span>Track Details</span>
+                  <span className="text-muted text-xs">{selectedFile.format}</span>
+                </div>
+
+                {/* Cover art preview */}
+                <div className="cover-wrapper">
+                  {editedMeta?.has_cover ? (
+                    <div className="cover-placeholder text-center">
+                      <ImageIcon size={32} className="text-muted" />
+                      <span>Cover Embedded</span>
+                    </div>
+                  ) : (
+                    <div className="cover-placeholder text-center">
+                      <ImageIcon size={32} />
+                      <span>No Cover Art</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Edit Form */}
+                <div className="meta-grid">
+                  <div className="meta-field">
+                    <label>Title</label>
+                    <input 
+                      type="text" 
+                      className="detail-input"
+                      value={editedMeta?.title || ''}
+                      onChange={(e) => handleFieldChange('title', e.target.value)}
+                    />
+                  </div>
+                  <div className="meta-field">
+                    <label>Artist</label>
+                    <input 
+                      type="text" 
+                      className="detail-input"
+                      value={editedMeta?.artist || ''}
+                      onChange={(e) => handleFieldChange('artist', e.target.value)}
+                    />
+                  </div>
+                  <div className="meta-field">
+                    <label>Album</label>
+                    <input 
+                      type="text" 
+                      className="detail-input"
+                      value={editedMeta?.album || ''}
+                      onChange={(e) => handleFieldChange('album', e.target.value)}
+                    />
+                  </div>
+                  <div className="meta-field">
+                    <label>Album Artist</label>
+                    <input 
+                      type="text" 
+                      className="detail-input"
+                      value={editedMeta?.album_artist || ''}
+                      onChange={(e) => handleFieldChange('album_artist', e.target.value)}
+                    />
+                  </div>
+                  <div className="meta-field">
+                    <label>Year</label>
+                    <input 
+                      type="text" 
+                      className="detail-input"
+                      value={editedMeta?.year || ''}
+                      onChange={(e) => handleFieldChange('year', e.target.value)}
+                    />
+                  </div>
+                  <div className="meta-field">
+                    <label>Genre</label>
+                    <input 
+                      type="text" 
+                      className="detail-input"
+                      value={editedMeta?.genre || ''}
+                      onChange={(e) => handleFieldChange('genre', e.target.value)}
+                    />
+                  </div>
+                  <div className="meta-field">
+                    <label>Track Number</label>
+                    <input 
+                      type="text" 
+                      className="detail-input"
+                      value={editedMeta?.track_number || ''}
+                      onChange={(e) => handleFieldChange('track_number', e.target.value)}
+                    />
+                  </div>
+                  <div className="meta-field">
+                    <label>Disc Number</label>
+                    <input 
+                      type="text" 
+                      className="detail-input"
+                      value={editedMeta?.disc_number || '1'}
+                      onChange={(e) => handleFieldChange('disc_number', e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                {/* Lyrics Section */}
+                <div className="mb-4">
+                  <div className="lyrics-tabs">
+                    <button 
+                      className={`lyrics-tab-btn ${lyricsTab === 'plain' ? 'active' : ''}`}
+                      onClick={() => setLyricsTab('plain')}
+                    >
+                      Plain Lyrics
+                    </button>
+                    <button 
+                      className={`lyrics-tab-btn ${lyricsTab === 'synced' ? 'active' : ''}`}
+                      onClick={() => setLyricsTab('synced')}
+                    >
+                      Synced (LRC)
+                    </button>
+                  </div>
+
+                  {lyricsTab === 'plain' ? (
+                    <textarea 
+                      className="textarea-lyrics"
+                      placeholder="Paste plain lyrics text here..."
+                      value={editedMeta?.lyrics || ''}
+                      onChange={(e) => handleFieldChange('lyrics', e.target.value)}
+                    />
+                  ) : (
+                    <div>
+                      <textarea 
+                        className="textarea-lyrics font-mono"
+                        placeholder="[00:12.34]Synced lyric lines..."
+                        value={editedMeta?.synced_lyrics || ''}
+                        onChange={(e) => handleFieldChange('synced_lyrics', e.target.value)}
+                      />
+                      {editedMeta?.synced_lyrics && (
+                        <div className="synced-lyrics-list mt-2">
+                          {parseLrcText(editedMeta.synced_lyrics).map((line, idx) => (
+                            <div key={idx} className="synced-line">
+                              <span className="synced-time">{line.time}</span>
+                              <span className="synced-text">{line.text}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Organization Sub-Panel */}
+                <div className="glass-panel p-4 mb-4">
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="text-sm font-semibold flex items-center gap-2 cursor-pointer">
+                      <input 
+                        type="checkbox" 
+                        checked={organizeEnabled} 
+                        onChange={(e) => setOrganizeEnabled(e.target.checked)}
+                      />
+                      Enable File Organization
+                    </label>
+                  </div>
+                  {organizeEnabled && (
+                    <div className="flex flex-col gap-2 mt-2">
+                      <label className="text-xs">Rename Pattern</label>
+                      <input 
+                        type="text" 
+                        className="detail-input text-xs" 
+                        value={organizePattern}
+                        onChange={(e) => setOrganizePattern(e.target.value)}
+                      />
+                      <label className="text-xs">Output Base Directory (leave empty to keep same)</label>
+                      <input 
+                        type="text" 
+                        className="detail-input text-xs" 
+                        placeholder="e.g. D:\OrganizedMusic"
+                        value={customOutDir}
+                        onChange={(e) => setCustomOutDir(e.target.value)}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* Manual Search Overrides */}
+                <div className="flex gap-2 mb-4">
+                  <input 
+                    type="text" 
+                    className="detail-input text-xs"
+                    placeholder="Manual Search (e.g. Linkin Park Numb)"
+                    value={manualSearchQuery}
+                    onChange={(e) => setManualSearchQuery(e.target.value)}
+                  />
+                  <button 
+                    className="btn-secondary text-xs flex items-center gap-1"
+                    disabled={isIdentifying}
+                    onClick={() => autoIdentify(selectedFile, manualSearchQuery)}
+                  >
+                    <Search size={12} /> Search
+                  </button>
+                </div>
+
+                {/* Actions */}
+                <div className="flex gap-2">
+                  <button 
+                    className="btn-primary flex-1"
+                    disabled={isSaving}
+                    onClick={() => saveTags(editedMeta)}
+                  >
+                    <Save size={16} /> Save Changes
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="text-center p-4 text-muted">
+                <Music size={48} className="mb-4 mx-auto" />
+                <p>Select a track from the scanner list to preview and edit its metadata.</p>
+              </div>
+            )
+          )}
+
+          {activeTab === 'transcoder' && (
+            <div className="transcoder-grid">
+              <div className="details-header">Audio Transcoder</div>
+              
+              <div className="flex flex-col gap-4">
+                <p className="text-sm text-secondary">
+                  Convert audio formats lossy or lossless. Select tracks in the organizer, configure the target codec below, and transcode.
+                </p>
+
+                {/* Target Formats */}
+                <div className="meta-grid">
+                  <div className="meta-field">
+                    <label>Target Format</label>
+                    <select 
+                      className="detail-input"
+                      value={targetFormat}
+                      onChange={(e) => setTargetFormat(e.target.value)}
+                    >
+                      <option value="mp3">MP3 (Lossy)</option>
+                      <option value="m4a">M4A (AAC - Lossy)</option>
+                      <option value="flac">FLAC (Lossless)</option>
+                      <option value="wav">WAV (PCM - Uncompressed)</option>
+                      <option value="ogg">OGG (Vorbis)</option>
+                    </select>
+                  </div>
+                  
+                  {['mp3', 'm4a', 'ogg'].includes(targetFormat) && (
+                    <div className="meta-field">
+                      <label>Target Bitrate</label>
+                      <select 
+                        className="detail-input"
+                        value={targetBitrate}
+                        onChange={(e) => setTargetBitrate(e.target.value)}
+                      >
+                        <option value="320k">320 kbps (High)</option>
+                        <option value="256k">256 kbps (Medium-High)</option>
+                        <option value="192k">192 kbps (Medium)</option>
+                        <option value="128k">128 kbps (Standard)</option>
+                      </select>
+                    </div>
+                  )}
+                </div>
+
+                <label className="text-sm flex items-center gap-2 cursor-pointer mb-4">
+                  <input 
+                    type="checkbox" 
+                    checked={deleteSource}
+                    onChange={(e) => setDeleteSource(e.target.checked)}
+                  />
+                  Delete original file after successful conversion
+                </label>
+
+                {/* Scanned files checklist */}
+                <label className="text-xs font-semibold text-secondary">SELECT FILES TO CONVERT:</label>
+                <div className="synced-lyrics-list" style={{ height: '220px' }}>
+                  {files.map(file => (
+                    <label key={file.file_path} className="flex items-center gap-2 p-1 text-xs cursor-pointer hover:bg-white-5">
+                      <input 
+                        type="checkbox"
+                        checked={selectedTranscodeFiles.includes(file.file_path)}
+                        onChange={() => handleToggleTranscodeSelect(file.file_path)}
+                      />
+                      <span>{file.file_name}</span>
+                      {transcodeProgress[file.file_path] && (
+                        <span className={`badge text-xs ml-auto ${
+                          transcodeProgress[file.file_path] === 'done' ? 'badge-identified' : 
+                          transcodeProgress[file.file_path] === 'failed' ? 'badge-unidentified' : 'badge-no-lyrics'
+                        }`}>
+                          {transcodeProgress[file.file_path]}
+                        </span>
+                      )}
+                    </label>
+                  ))}
+                </div>
+
+                <button 
+                  className="btn-primary mt-2"
+                  onClick={handleTranscodeBatch}
+                >
+                  <Cpu size={16} /> Convert Selected Files
+                </button>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'gemini' && (
+            <div className="gemini-chat-container">
+              <div className="details-header">Gemini Music Assistant</div>
+              
+              <div className="chat-history">
+                {geminiChat.map((msg, index) => (
+                  <div key={index} className={`chat-message ${msg.role}`}>
+                    <div>{msg.text}</div>
+                    {msg.proposedTags && (
+                      <button 
+                        className="btn-primary mt-2 text-xs" 
+                        style={{ padding: '0.2rem 0.5rem' }}
+                        onClick={() => {
+                          setOriginalMeta({ ...selectedFile.tags });
+                          setProposedMeta(msg.proposedTags);
+                          setShowDiffModal(true);
+                        }}
+                      >
+                        Apply proposal
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {isGeminiLoading && (
+                  <div className="chat-message model flex items-center gap-2">
+                    <RefreshCw className="animate-spin" size={14} /> Think with Gemini...
+                  </div>
+                )}
+              </div>
+              
+              <div className="chat-input-bar">
+                <input 
+                  type="text" 
+                  className="detail-input"
+                  placeholder="Ask Gemini to identify/explain audio details..."
+                  value={geminiInput}
+                  onChange={(e) => setGeminiInput(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleGeminiSend()}
+                />
+                <button className="btn-primary" onClick={handleGeminiSend}>
+                  <ArrowRight size={16} />
+                </button>
+              </div>
+            </div>
+          )}
+
+        </section>
+      </main>
+
+      {/* METADATA DIFF VIEWER MODAL */}
+      {showDiffModal && proposedMeta && (
+        <div className="overlay">
+          <div className="modal glass-panel glass-panel-glow">
+            <h3 className="details-header" style={{ marginBottom: '0.5rem' }}>Verify Proposed Metadata</h3>
+            <p className="text-xs text-secondary mb-4">
+              We identified this track using {proposedMeta.cover_url ? 'AcoustID + MusicBrainz' : 'MusicBrainz search'}.
+              Select which fields you want to update.
+            </p>
+
+            <div className="diff-grid">
+              {/* Cover Art Image Diff */}
+              {proposedMeta.cover_url && (
+                <div className="diff-row">
+                  <label>Artwork</label>
+                  <span className="diff-value-old">No Cover / Current Cover</span>
+                  <span className="diff-value-new flex items-center gap-2">
+                    <img 
+                      src={proposedMeta.cover_url} 
+                      alt="Proposed Cover" 
+                      style={{ width: '40px', height: '40px', borderRadius: '4px', objectFit: 'cover' }}
+                    />
+                    Link Found
+                  </span>
+                  <input type="checkbox" defaultChecked />
+                </div>
+              )}
+
+              {/* Text Tag Diffs */}
+              {[
+                { label: 'Title', key: 'title' },
+                { label: 'Artist', key: 'artist' },
+                { label: 'Album', key: 'album' },
+                { label: 'Album Artist', key: 'album_artist' },
+                { label: 'Year', key: 'year' },
+                { label: 'Genre', key: 'genre' },
+                { label: 'Track #', key: 'track_number' },
+                { label: 'Disc #', key: 'disc_number' }
+              ].map(field => {
+                const oldVal = originalMeta?.[field.key] || '<empty>';
+                const newVal = proposedMeta[field.key] || '<empty>';
+                const hasChange = oldVal !== newVal;
+                
+                return (
+                  <div key={field.key} className="diff-row" style={!hasChange ? { opacity: 0.6 } : {}}>
+                    <label>{field.label}</label>
+                    <span className="diff-value-old">{oldVal}</span>
+                    <span className="diff-value-new">{newVal}</span>
+                    <input type="checkbox" defaultChecked={hasChange} id={`diff-check-${field.key}`} />
+                  </div>
+                );
+              })}
+
+              {/* Lyrics Diff */}
+              {proposedMeta.lyrics && (
+                <div className="diff-row">
+                  <label>Lyrics</label>
+                  <span className="diff-value-old">
+                    {originalMeta?.lyrics ? 'Lyrics present' : '<empty>'}
+                  </span>
+                  <span className="diff-value-new">
+                    {proposedMeta.synced_lyrics ? 'Synced LRC found' : 'Plain Text found'}
+                  </span>
+                  <input type="checkbox" defaultChecked />
+                </div>
+              )}
+            </div>
+
+            <div className="modal-actions">
+              <button 
+                className="btn-secondary" 
+                onClick={() => setShowDiffModal(false)}
+              >
+                Cancel
+              </button>
+              <button 
+                className="btn-primary"
+                onClick={() => {
+                  // Collect selected edits
+                  const mergedMeta = { ...proposedMeta };
+                  
+                  // Apply checks
+                  [
+                    'title', 'artist', 'album', 'album_artist', 
+                    'year', 'genre', 'track_number', 'disc_number'
+                  ].forEach(k => {
+                    const el = document.getElementById(`diff-check-${k}`);
+                    if (el && !el.checked) {
+                      mergedMeta[k] = originalMeta?.[k] || '';
+                    }
+                  });
+
+                  saveTags(mergedMeta, proposedMeta.cover_url);
+                }}
+              >
+                Apply Selected Tags
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}

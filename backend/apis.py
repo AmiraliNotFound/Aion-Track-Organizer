@@ -1,0 +1,400 @@
+import os
+import sys
+import json
+import subprocess
+import urllib.parse
+import requests
+import google.generativeai as genai
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# Setup Gemini API Key if available
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+if GEMINI_API_KEY:
+    genai.configure(api_key=GEMINI_API_KEY)
+
+# AcoustID public client ID (Users can override this in their .env)
+ACOUSTID_CLIENT_KEY = os.getenv("ACOUSTID_CLIENT_KEY", "8Wa5ZCcZ")
+
+# Get path to fpcalc binary
+BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+FPCALC_PATH = os.path.join(BACKEND_DIR, "bin", "fpcalc.exe" if sys.platform == "win32" else "fpcalc")
+if not os.path.exists(FPCALC_PATH):
+    # Fallback to system PATH if the local one wasn't downloaded yet
+    FPCALC_PATH = "fpcalc"
+
+# MusicBrainz requires a descriptive User-Agent
+HEADERS = {
+    "User-Agent": "AionTrackOrganizer/1.0 ( https://github.com/AmiraliNotFound/Aion-Track-Organizer )"
+}
+
+
+# --- AUDIO FINGERPRINTING (AcoustID) ---
+
+def generate_fingerprint(file_path):
+    """
+    Executes fpcalc on the audio file and returns (duration_seconds, fingerprint_string).
+    """
+    if not os.path.exists(file_path):
+        return None, "File not found"
+
+    cmd = [FPCALC_PATH, "-json", file_path]
+    try:
+        # Run process hidden on Windows
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+        )
+        if result.returncode != 0:
+            return None, f"fpcalc failed: {result.stderr.decode('utf-8', errors='ignore')}"
+            
+        data = json.loads(result.stdout.decode("utf-8"))
+        return {
+            "duration": int(data.get("duration", 0)),
+            "fingerprint": data.get("fingerprint", "")
+        }, None
+        
+    except Exception as e:
+        return None, f"Error running fpcalc: {str(e)}"
+
+
+def lookup_acoustid(duration, fingerprint):
+    """
+    Queries AcoustID API to find MusicBrainz recording IDs.
+    """
+    url = "https://api.acoustid.org/v2/lookup"
+    params = {
+        "client": ACOUSTID_CLIENT_KEY,
+        "meta": "recordings releasegroups releases tracks",
+        "duration": duration,
+        "fingerprint": fingerprint
+    }
+    
+    try:
+        resp = requests.get(url, params=params, timeout=10)
+        if resp.status_code != 200:
+            return None, f"AcoustID API error: {resp.status_code}"
+        data = resp.json()
+        
+        if data.get("status") != "ok":
+            return None, f"AcoustID response status: {data.get('status')}"
+            
+        results = data.get("results", [])
+        if not results:
+            return [], None
+            
+        # Parse matches
+        matches = []
+        for result in results:
+            score = result.get("score", 0)
+            for recording in result.get("recordings", []):
+                rec_id = recording.get("id")
+                title = recording.get("title", "")
+                
+                artists = []
+                for art in recording.get("artists", []):
+                    artists.append(art.get("name", ""))
+                artist_name = ", ".join(artists) if artists else "Unknown Artist"
+                
+                # Find releases (albums)
+                releases = []
+                for rel in recording.get("releases", []):
+                    releases.append({
+                        "release_id": rel.get("id", ""),
+                        "release_title": rel.get("title", ""),
+                        "track_number": rel.get("track_number", "")
+                    })
+                    
+                matches.append({
+                    "score": score,
+                    "mbid": rec_id,
+                    "title": title,
+                    "artist": artist_name,
+                    "releases": releases
+                })
+        # Sort matches by score descending
+        matches.sort(key=lambda x: x["score"], reverse=True)
+        return matches, None
+                
+    except Exception as e:
+        return None, f"AcoustID lookup failed: {str(e)}"
+
+
+# --- MUSICBRAINZ API ---
+
+def get_musicbrainz_recording_details(mbid):
+    """
+    Fetches release, artists, and year metadata from MusicBrainz using Recording ID.
+    """
+    url = f"https://musicbrainz.org/ws/2/recording/{mbid}"
+    params = {
+        "fmt": "json",
+        "inc": "artists+releases+release-groups+tags"
+    }
+    
+    try:
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=10)
+        if resp.status_code != 200:
+            return None, f"MusicBrainz API error: {resp.status_code}"
+        
+        data = resp.json()
+        
+        # Extract details
+        title = data.get("title", "")
+        artists = [a.get("name", "") for a in data.get("artist-credit", [])]
+        artist = ", ".join(artists) if artists else ""
+        
+        releases = data.get("releases", [])
+        album = ""
+        album_artist = ""
+        year = ""
+        release_id = ""
+        track_number = ""
+        
+        # Pick the primary/first album release if available
+        if releases:
+            # Prefer albums over singles if possible
+            primary_releases = [r for r in releases if r.get("status") == "Official"]
+            selected_release = primary_releases[0] if primary_releases else releases[0]
+            
+            album = selected_release.get("title", "")
+            release_id = selected_release.get("id", "")
+            
+            # Track number
+            media = selected_release.get("media", [])
+            if media and media[0].get("tracks"):
+                track_number = str(media[0]["tracks"][0].get("number", ""))
+                
+            # Year/Date
+            date = selected_release.get("date") or selected_release.get("release-group", {}).get("first-release-date")
+            if date:
+                year = date.split("-")[0]
+                
+            # Album Artist
+            credit = selected_release.get("artist-credit")
+            if credit:
+                album_artist = ", ".join([a.get("name", "") for a in credit])
+        
+        # Genre tags
+        genres = [t.get("name", "") for t in data.get("tags", [])]
+        genre = genres[0].title() if genres else ""
+        
+        return {
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "album_artist": album_artist or artist,
+            "year": year,
+            "track_number": track_number,
+            "genre": genre,
+            "release_id": release_id,
+            "mbid": mbid
+        }, None
+                
+    except Exception as e:
+        return None, f"MusicBrainz fetch failed: {str(e)}"
+
+
+def search_musicbrainz_text(query):
+    """
+    Search MusicBrainz using text query. Useful when fingerprint fails.
+    """
+    url = "https://musicbrainz.org/ws/2/recording"
+    params = {
+        "query": query,
+        "fmt": "json",
+        "limit": 5
+    }
+    
+    try:
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=10)
+        if resp.status_code != 200:
+            return None, f"MusicBrainz Search error: {resp.status_code}"
+        data = resp.json()
+        
+        recordings = data.get("recordings", [])
+        results = []
+        for rec in recordings:
+            mbid = rec.get("id")
+            title = rec.get("title", "")
+            artists = [a.get("name", "") for a in rec.get("artist-credit", [])]
+            artist = ", ".join(artists) if artists else ""
+            
+            releases = rec.get("releases", [])
+            album = releases[0].get("title", "") if releases else ""
+            release_id = releases[0].get("id", "") if releases else ""
+            
+            date = rec.get("releases", [{}])[0].get("date")
+            year = date.split("-")[0] if date else ""
+            
+            results.append({
+                "mbid": mbid,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "release_id": release_id,
+                "year": year
+            })
+        return results, None
+    except Exception as e:
+        return None, f"MusicBrainz Search failed: {str(e)}"
+
+
+# --- COVER ART ARCHIVE API ---
+
+def get_cover_art_url(release_id):
+    """
+    Queries Cover Art Archive with a Release ID and returns a high-res cover image URL.
+    """
+    if not release_id:
+        return None, "Invalid Release ID"
+        
+    url = f"https://coverartarchive.org/release/{release_id}"
+    try:
+        resp = requests.get(url, timeout=10)
+        if resp.status_code == 404:
+            return None, "No cover art found for this release"
+        elif resp.status_code != 200:
+            return None, f"Cover Art Archive error: {resp.status_code}"
+            
+        data = resp.json()
+        images = data.get("images", [])
+        
+        if not images:
+            return None, "No cover images found"
+            
+        # Search for front image
+        front_image = None
+        for img in images:
+            if img.get("front") is True:
+                front_image = img
+                break
+                
+        if not front_image:
+            front_image = images[0]
+            
+        # Get the large thumbnail or the original image
+        img_url = front_image.get("thumbnails", {}).get("large") or front_image.get("image")
+        return img_url, None
+                
+    except Exception as e:
+        return None, f"Cover Art Archive query failed: {str(e)}"
+
+
+def download_image_bytes(url):
+    """
+    Downloads an image file and returns (bytes, mime_type)
+    """
+    try:
+        resp = requests.get(url, timeout=15)
+        if resp.status_code != 200:
+            return None, None
+        data = resp.content
+        mime = resp.headers.get("Content-Type", "image/jpeg")
+        return data, mime
+    except Exception as e:
+        print(f"Failed to download image from {url}: {e}")
+        return None, None
+
+
+# --- LRCLIB API (LYRICS) ---
+
+def get_lyrics(title, artist, album="", duration=0):
+    """
+    Queries LRCLIB for plain and synchronized lyrics.
+    """
+    url = "https://lrclib.net/api/get"
+    params = {
+        "track_name": title,
+        "artist_name": artist,
+    }
+    if album:
+        params["album_name"] = album
+    if duration > 0:
+        params["duration"] = int(duration)
+        
+    try:
+        resp = requests.get(url, params=params, timeout=10)
+        if resp.status_code == 404:
+            # Fallback to search endpoint
+            return search_lyrics_fallback(title, artist)
+        elif resp.status_code != 200:
+            return None, f"LRCLIB API returned status {resp.status_code}"
+            
+        data = resp.json()
+        return {
+            "lyrics": data.get("plainLyrics", ""),
+            "synced_lyrics": data.get("syncedLyrics", "")
+        }, None
+                
+    except Exception as e:
+        return None, f"LRCLIB query failed: {str(e)}"
+
+
+def search_lyrics_fallback(title, artist):
+    """
+    Searches LRCLIB if the direct fetch fails.
+    """
+    query = f"{artist} - {title}"
+    url = "https://lrclib.net/api/search"
+    params = {"q": query}
+    
+    try:
+        resp = requests.get(url, params=params, timeout=10)
+        if resp.status_code != 200:
+            return None, f"LRCLIB search error: {resp.status_code}"
+            
+        results = resp.json()
+        if not results:
+            return {"lyrics": "", "synced_lyrics": ""}, None
+            
+        # Pick the first result that has lyrics
+        best_match = results[0]
+        return {
+            "lyrics": best_match.get("plainLyrics", ""),
+            "synced_lyrics": best_match.get("syncedLyrics", "")
+        }, None
+    except Exception as e:
+        return None, f"LRCLIB search fallback failed: {str(e)}"
+
+
+# --- GEMINI FALLBACK METADATA SEARCH ---
+
+def gemini_extract_metadata(filename, folder_name="", file_tags=None):
+    """
+    Utilizes Gemini API to extract clean tags from a messy filename and directory name.
+    """
+    if not GEMINI_API_KEY:
+        return None, "Gemini API key not configured in .env"
+        
+    prompt = f"""
+    You are an expert music archivist. I have a music file with a messy file name and folder path.
+    I need you to parse them and output clean metadata.
+    
+    Input Details:
+    - Filename: "{filename}"
+    - Folder Name: "{folder_name}"
+    - Current File Tags: {json.dumps(file_tags) if file_tags else 'None'}
+    
+    Rules:
+    1. Deduce the correct Title, Artist, Album, Year, and Genre.
+    2. Clean up any download noise (e.g. '128kbps', 'Official Video', 'yt5s.com', 'MP3', brackets, hyphens).
+    3. If you aren't sure, provide your best guess based on web music knowledge.
+    4. Respond ONLY with a valid JSON object containing these keys: 'title', 'artist', 'album', 'year', 'genre'. Do not write markdown tags around the JSON.
+    """
+    
+    try:
+        model = genai.GenerativeModel("gemini-1.5-flash")
+        response = model.generate_content(
+            prompt,
+            generation_config={"response_mime_type": "application/json"}
+        )
+        
+        metadata = json.loads(response.text.strip())
+        return metadata, None
+        
+    except Exception as e:
+        return None, f"Gemini extraction failed: {str(e)}"
