@@ -19,7 +19,8 @@ from backend.apis import (
     get_cover_art_url,
     download_image_bytes,
     get_lyrics,
-    gemini_extract_metadata
+    gemini_extract_metadata,
+    gemini_correct_compilation
 )
 
 # --- STARTUP LIFESPAN ---
@@ -255,6 +256,40 @@ def identify_track(req: IdentifyRequest):
                 best_rec, mb_err = get_musicbrainz_recording_details(search_results[0]["mbid"])
                 if best_rec:
                     proposed_metadata.update(best_rec)
+
+    # Step 3.5: Various Artists Compilation Correction Fallback
+    is_compilation = (
+        proposed_metadata.get("album_artist") == "Various Artists" or
+        "various artists" in str(proposed_metadata.get("album_artist")).lower() or
+        "compilation" in str(proposed_metadata.get("album")).lower()
+    )
+    if is_compilation and proposed_metadata.get("title") and proposed_metadata.get("artist"):
+        print("Match linked to Various Artists compilation release. Running correction...")
+        
+        # Try Gemini compilation correction
+        gemini_fix = gemini_correct_compilation(
+            proposed_metadata["title"],
+            proposed_metadata["artist"],
+            proposed_metadata["album"]
+        )
+        if gemini_fix and gemini_fix.get("album") and gemini_fix.get("album_artist"):
+            print(f"Gemini corrected compilation to: '{gemini_fix['album']}' by '{gemini_fix['album_artist']}'")
+            proposed_metadata["album"] = gemini_fix["album"]
+            proposed_metadata["album_artist"] = gemini_fix["album_artist"]
+            if gemini_fix.get("year"):
+                proposed_metadata["year"] = str(gemini_fix["year"])
+            if gemini_fix.get("genre"):
+                proposed_metadata["genre"] = gemini_fix["genre"]
+            
+            # Since the album changed, clear release_id to prevent pulling compilation artwork
+            proposed_metadata["release_id"] = ""
+        else:
+            # Heuristic fallback if Gemini not configured or failed
+            print("Gemini correction unavailable/failed. Falling back to heuristic override.")
+            proposed_metadata["album_artist"] = proposed_metadata["artist"]
+            album_lower = proposed_metadata["album"].lower()
+            if "various artists" in album_lower or "christmas" in album_lower or "compilation" in album_lower:
+                proposed_metadata["album"] = f"{proposed_metadata['title']} - Single"
 
     # Step 4: Fetch Cover Art URL
     if proposed_metadata.get("release_id"):

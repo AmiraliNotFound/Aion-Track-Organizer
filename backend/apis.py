@@ -408,6 +408,41 @@ def search_lyrics_fallback(title, artist):
         return None, f"LRCLIB search fallback failed: {str(e)}"
 
 
+def gemini_correct_compilation(title, artist, current_album):
+    """
+    Utilizes Gemini API to find the original artist album or single for a song that was matched to a Various Artists compilation.
+    """
+    if not GEMINI_API_KEY:
+        return None
+        
+    prompt = f"""
+    You are an expert music archivist. The song "{title}" by "{artist}" was matched to the compilation album "{current_album}".
+    However, I want the artist's original album or single release instead of the compilation.
+    
+    Please find the original album name, album artist, release year, and genre for this song.
+    
+    Respond ONLY with a valid JSON object containing these keys:
+    - 'album': the name of the original album or single (e.g. 'The Evergreen - Single' or 'Silver and Gold')
+    - 'album_artist': the name of the album artist (e.g. 'Mree')
+    - 'year': the original release year (e.g. '2016')
+    - 'genre': the genre (e.g. 'Singer-Songwriter')
+    
+    Do not write any markdown styling, formatting, or extra text. Just the raw JSON.
+    """
+    
+    try:
+        model = genai.GenerativeModel("gemini-1.5-flash")
+        response = model.generate_content(
+            prompt,
+            generation_config={"response_mime_type": "application/json"}
+        )
+        data = json.loads(response.text.strip())
+        return data
+    except Exception as e:
+        print(f"Gemini compilation correction failed: {str(e)}")
+        return None
+
+
 # --- GEMINI FALLBACK METADATA SEARCH ---
 
 def gemini_extract_metadata(filename, folder_name="", file_tags=None):
