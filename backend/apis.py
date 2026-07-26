@@ -1,5 +1,6 @@
 import os
 import sys
+import re
 import json
 import subprocess
 import urllib.parse
@@ -161,8 +162,11 @@ def get_musicbrainz_recording_details(mbid):
                 score = 0
                 
                 # Check status
-                if r.get("status") == "Official":
-                    score += 20
+                rel_status = r.get("status", "")
+                if rel_status == "Official":
+                    score += 50
+                elif rel_status in ["Bootleg", "Pseudo-Release", "Promotion"]:
+                    score -= 150
                     
                 # Check artist credit match
                 release_artists = []
@@ -200,7 +204,18 @@ def get_musicbrainz_recording_details(mbid):
                     
                 if "Compilation" in rg_secondary:
                     score -= 80
+                if "Live" in rg_secondary:
+                    score -= 100
+                if "Bootleg" in rg_secondary:
+                    score -= 150
                     
+                # Check release title for date-format bootlegs e.g. "2015-05-21: Chicago Theatre..."
+                rel_title = r.get("title", "")
+                if re.match(r"^\d{4}-\d{2}-\d{2}", rel_title):
+                    score -= 150
+                if "bootleg" in rel_title.lower():
+                    score -= 100
+
                 scored_releases.append((score, r))
                 
             # Sort descending by score

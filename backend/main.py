@@ -268,14 +268,19 @@ def identify_track(req: IdentifyRequest):
                 if best_rec:
                     proposed_metadata.update(best_rec)
 
-    # Step 3.5: Various Artists Compilation Correction Fallback
+    # Step 3.5: Various Artists Compilation / Bootleg Correction Fallback
+    album_str = str(proposed_metadata.get("album", ""))
+    album_artist_str = str(proposed_metadata.get("album_artist", ""))
+    
     is_compilation = (
-        proposed_metadata.get("album_artist") == "Various Artists" or
-        "various artists" in str(proposed_metadata.get("album_artist")).lower() or
-        "compilation" in str(proposed_metadata.get("album")).lower()
+        album_artist_str == "Various Artists" or
+        "various artists" in album_artist_str.lower() or
+        "compilation" in album_str.lower() or
+        "bootleg" in album_str.lower() or
+        bool(re.match(r"^\d{4}-\d{2}-\d{2}", album_str))
     )
     if is_compilation and proposed_metadata.get("title") and proposed_metadata.get("artist"):
-        print("Match linked to Various Artists compilation release. Running correction...")
+        print(f"Match linked to compilation/bootleg release ('{album_str}'). Running correction...")
         
         # Try Gemini compilation correction
         gemini_fix = gemini_correct_compilation(

@@ -1258,7 +1258,7 @@ export default function App() {
                     />
                     Link Found
                   </span>
-                  <input type="checkbox" defaultChecked />
+                  <input type="checkbox" defaultChecked id="diff-check-cover_url" />
                 </div>
               )}
 
@@ -1273,16 +1273,30 @@ export default function App() {
                 { label: 'Track #', key: 'track_number' },
                 { label: 'Disc #', key: 'disc_number' }
               ].map(field => {
-                const oldVal = originalMeta?.[field.key] || '<empty>';
-                const newVal = proposedMeta[field.key] || '<empty>';
-                const hasChange = oldVal !== newVal;
+                const oldValRaw = originalMeta?.[field.key];
+                const newValRaw = proposedMeta[field.key];
+                
+                const oldValStr = oldValRaw !== undefined && oldValRaw !== null && oldValRaw !== '' ? String(oldValRaw) : '';
+                const newValStr = newValRaw !== undefined && newValRaw !== null && newValRaw !== '' ? String(newValRaw) : '';
+                
+                const oldVal = oldValStr || '<empty>';
+                const newVal = newValStr || '<empty>';
+                
+                const hasChange = oldValStr !== newValStr;
+                // Only check by default if there is a change AND the proposed value is not empty.
+                // If proposed value is empty, keep unchecked by default to prevent wiping existing tags.
+                const shouldCheck = hasChange && newValStr !== '';
                 
                 return (
                   <div key={field.key} className="diff-row" style={!hasChange ? { opacity: 0.6 } : {}}>
                     <label>{field.label}</label>
                     <span className="diff-value-old">{oldVal}</span>
                     <span className="diff-value-new">{newVal}</span>
-                    <input type="checkbox" defaultChecked={hasChange} id={`diff-check-${field.key}`} />
+                    <input 
+                      type="checkbox" 
+                      defaultChecked={shouldCheck} 
+                      id={`diff-check-${field.key}`} 
+                    />
                   </div>
                 );
               })}
@@ -1297,7 +1311,7 @@ export default function App() {
                   <span className="diff-value-new">
                     {proposedMeta.synced_lyrics ? 'Synced LRC found' : 'Plain Text found'}
                   </span>
-                  <input type="checkbox" defaultChecked />
+                  <input type="checkbox" defaultChecked id="diff-check-lyrics" />
                 </div>
               )}
             </div>
@@ -1315,7 +1329,7 @@ export default function App() {
                   // Collect selected edits
                   const mergedMeta = { ...proposedMeta };
                   
-                  // Apply checks
+                  // Apply checks for standard fields
                   [
                     'title', 'artist', 'album', 'album_artist', 
                     'year', 'genre', 'track_number', 'disc_number'
@@ -1326,7 +1340,18 @@ export default function App() {
                     }
                   });
 
-                  saveTags(mergedMeta, proposedMeta.cover_url);
+                  // Apply check for lyrics
+                  const lyricsCheck = document.getElementById('diff-check-lyrics');
+                  if (lyricsCheck && !lyricsCheck.checked) {
+                    mergedMeta.lyrics = originalMeta?.lyrics || '';
+                    mergedMeta.synced_lyrics = originalMeta?.synced_lyrics || '';
+                  }
+
+                  // Apply check for cover art
+                  const coverCheck = document.getElementById('diff-check-cover_url');
+                  const coverUrlToSave = (!coverCheck || coverCheck.checked) ? proposedMeta.cover_url : null;
+
+                  saveTags(mergedMeta, coverUrlToSave);
                 }}
               >
                 Apply Selected Tags
