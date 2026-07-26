@@ -8,15 +8,33 @@ import requests
 import google.generativeai as genai
 from dotenv import load_dotenv
 
-load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
+# Try loading from backend/.env, then root .env
+env_backend = os.path.abspath(os.path.join(os.path.dirname(__file__), ".env"))
+env_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env"))
+if os.path.exists(env_backend):
+    load_dotenv(dotenv_path=env_backend, override=True)
+elif os.path.exists(env_root):
+    load_dotenv(dotenv_path=env_root, override=True)
 
 # Setup Gemini API Key if available
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
+    try:
+        genai.configure(api_key=GEMINI_API_KEY)
+    except Exception as e:
+        print(f"Gemini API key configure warning: {e}")
 
 # AcoustID public client ID (Users can override this in their .env)
 ACOUSTID_CLIENT_KEY = os.getenv("ACOUSTID_CLIENT_KEY", "8Wa5ZCcZ")
+
+def get_socks_proxies():
+    proxy_env = os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or os.getenv("ALL_PROXY") or ""
+    if "10808" in proxy_env or "10809" in proxy_env or "1080" in proxy_env or os.path.exists(r"C:\Program Files (x86)\Proxifier"):
+        return {
+            "http": "socks5h://127.0.0.1:10808",
+            "https": "socks5h://127.0.0.1:10808"
+        }
+    return None
 
 def is_valid_key(key_str):
     if not key_str or not isinstance(key_str, str):
@@ -83,11 +101,13 @@ def get_spotify_token():
     try:
         url = "https://accounts.spotify.com/api/token"
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        proxies = get_socks_proxies()
         resp = requests.post(
             url,
             data={"grant_type": "client_credentials"},
             auth=(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET),
             headers=headers,
+            proxies=proxies,
             timeout=10
         )
         if resp.status_code == 200:
@@ -112,10 +132,13 @@ def get_spotify_metadata(artist, title, album=""):
     headers = {"Authorization": f"Bearer {token}", "User-Agent": "AionTrackOrganizer/1.0"}
     query = f'track:"{title}" artist:"{artist}"'
     url = f"https://api.spotify.com/v1/search?q={urllib.parse.quote(query)}&type=track&limit=5"
+    proxies = get_socks_proxies()
     
     try:
-        resp = requests.get(url, headers=headers, timeout=10)
-        if resp.status_code != 200:
+        resp = requests.get(url, headers=headers, proxies=proxies, timeout=10)
+        if resp.status_code == 403:
+            return None, "Spotify Web API search requires a Premium Spotify developer account"
+        elif resp.status_code != 200:
             return None, f"Spotify search error: {resp.status_code}"
             
         data = resp.json()
@@ -714,12 +737,16 @@ def search_lyrics_fallback(title, artist):
         return {"lyrics": "", "synced_lyrics": ""}, None
 
 
-def gemini_correct_compilation(title, artist, current_album, model_name="gemini-1.5-flash"):
+def gemini_correct_compilation(title, artist, current_album, model_name="models/gemini-2.0-flash"):
     """
     Utilizes Gemini API to find the original artist studio album for a song matched to a compilation/live release.
     """
     if not GEMINI_API_KEY:
         return None
+
+    # Normalize model name
+    if "1.5" in model_name or "2.5" in model_name:
+        model_name = "models/gemini-2.0-flash"
         
     prompt = f"""
     You are an expert music archivist. The song "{title}" by "{artist}" was matched to the live or compilation album "{current_album}".
@@ -736,17 +763,23 @@ def gemini_correct_compilation(title, artist, current_album, model_name="gemini-
     Do not write any markdown styling, formatting, or extra text. Just the raw JSON.
     """
     
-    try:
-        model = genai.GenerativeModel(model_name)
-        response = model.generate_content(
-            prompt,
-            generation_config={"response_mime_type": "application/json"}
-        )
-        data = json.loads(response.text.strip())
-        return data
-    except Exception as e:
-        print(f"Gemini compilation correction failed: {str(e)}")
-        return None
+    import time
+    for attempt in range(2):
+        try:
+            model = genai.GenerativeModel(model_name)
+            response = model.generate_content(
+                prompt,
+                generation_config={"response_mime_type": "application/json"}
+            )
+            data = json.loads(response.text.strip())
+            return data
+        except Exception as e:
+            if "429" in str(e) and attempt == 0:
+                print("   ↳ Gemini rate limit (429) encountered. Retrying in 2 seconds...")
+                time.sleep(2)
+            else:
+                print(f"Gemini compilation correction failed: {str(e)}")
+                return None
 
 
 # --- GEMINI FALLBACK METADATA SEARCH ---
