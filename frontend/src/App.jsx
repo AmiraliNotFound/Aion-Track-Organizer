@@ -1337,8 +1337,11 @@ export default function App() {
                       >
                         <div className="preset-tier-header">
                           <span className="preset-tier-name">{preset.name}</span>
-                          <span className="preset-tier-badge" style={{ background: preset.color }}>{preset.badge}</span>
+                          {preset.recommended && <span className="preset-tier-badge" style={{ background: preset.color }}>{preset.badge}</span>}
                         </div>
+                        {!preset.recommended && (
+                          <span className="preset-tier-subbadge" style={{ color: preset.color }}>{preset.badge}</span>
+                        )}
                         <p className="preset-tier-desc">{preset.desc}</p>
                         <div className="preset-tier-steps">
                           {preset.steps.filter(s => s.enabled).map(s => (
@@ -1382,10 +1385,10 @@ export default function App() {
                           />
                           <div className="flex flex-col min-w-0">
                             <span className="text-sm font-medium" style={{ color: step.enabled ? '#f0f0f0' : '#555' }}>
-                              <span className="text-muted text-xs mr-1 font-mono">{(idx + 1).toString().padStart(2, '0')}.</span>
+                              <span className="text-muted text-xs font-mono" style={{ marginRight: '0.4rem' }}>{(idx + 1).toString().padStart(2, '0')}.</span>
                               {meta.label}
                             </span>
-                            <span className="text-xxs truncate" style={{ color: step.enabled ? '#888' : '#444' }}>{meta.desc}</span>
+                            <span className="text-xxs truncate" style={{ color: step.enabled ? '#888' : '#444', paddingLeft: '1.5rem' }}>{meta.desc}</span>
                           </div>
                         </label>
                         <div className="flex gap-1 flex-shrink-0">
