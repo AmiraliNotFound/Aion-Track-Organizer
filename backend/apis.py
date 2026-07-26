@@ -154,11 +154,58 @@ def get_musicbrainz_recording_details(mbid):
         release_id = ""
         track_number = ""
         
-        # Pick the primary/first album release if available
+        # Pick the best release using a scoring system
         if releases:
-            # Prefer albums over singles if possible
-            primary_releases = [r for r in releases if r.get("status") == "Official"]
-            selected_release = primary_releases[0] if primary_releases else releases[0]
+            scored_releases = []
+            for r in releases:
+                score = 0
+                
+                # Check status
+                if r.get("status") == "Official":
+                    score += 20
+                    
+                # Check artist credit match
+                release_artists = []
+                credit = r.get("artist-credit", [])
+                for c in credit:
+                    art = c.get("artist", {})
+                    if art.get("name"):
+                        release_artists.append(art["name"].lower())
+                    if c.get("name"):
+                        release_artists.append(c["name"].lower())
+                        
+                artist_lower = artist.lower()
+                matched_artist = False
+                for ra in release_artists:
+                    if ra and (ra in artist_lower or artist_lower in ra):
+                        matched_artist = True
+                        break
+                        
+                if matched_artist:
+                    score += 100
+                elif "various artists" in release_artists:
+                    score -= 100
+                    
+                # Check release group types
+                rg = r.get("release-group", {})
+                rg_type = rg.get("primary-type", "")
+                rg_secondary = rg.get("secondary-types", []) or []
+                
+                if rg_type == "Album":
+                    score += 40
+                elif rg_type == "EP":
+                    score += 50
+                elif rg_type == "Single":
+                    score += 60
+                    
+                if "Compilation" in rg_secondary:
+                    score -= 80
+                    
+                scored_releases.append((score, r))
+                
+            # Sort descending by score
+            scored_releases.sort(key=lambda x: x[0], reverse=True)
+            selected_release = scored_releases[0][1]
             
             album = selected_release.get("title", "")
             release_id = selected_release.get("id", "")
