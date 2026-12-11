@@ -4,8 +4,10 @@ import struct
 import shutil
 import unittest
 
-from backend.tagger import read_tags, write_tags, extract_cover
+from backend.tagger import read_tags, write_tags, extract_cover, _parse_pair_tag
 from backend.converter import transcode_audio
+from backend.main import app
+from fastapi.testclient import TestClient
 
 TEST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests")
 MOCK_WAV = os.path.join(TEST_DIR, "mock_song.wav")
@@ -113,6 +115,94 @@ class TestAudioBackend(unittest.TestCase):
         # Clean up output MP3
         if os.path.exists(result_path):
             os.remove(result_path)
+
+    def test_03_parse_pair_tag_and_none_int_values(self):
+        """Verify _parse_pair_tag handles track/disc ratios and write_tags accepts None/int values."""
+        self.assertEqual(_parse_pair_tag("01/12"), (1, 12))
+        self.assertEqual(_parse_pair_tag("3"), (3, 0))
+        self.assertEqual(_parse_pair_tag(3), (3, 0))
+        self.assertEqual(_parse_pair_tag(""), (0, 0))
+        self.assertEqual(_parse_pair_tag(None), (0, 0))
+
+        wav_path = os.path.join(TEST_DIR, "none_int_test.wav")
+        create_mock_wav(wav_path)
+        success = write_tags(wav_path, {
+            "title": "Clean Song",
+            "artist": "Test Artist",
+            "album": None,
+            "album_artist": None,
+            "year": 2024,
+            "track_number": "02/10",
+            "disc_number": 1,
+            "genre": None,
+            "lyrics": None,
+            "synced_lyrics": None,
+        })
+        self.assertTrue(success)
+        meta = read_tags(wav_path)
+        self.assertEqual(meta["title"], "Clean Song")
+        self.assertEqual(meta["year"], "2024")
+        self.assertEqual(meta["track_number"], "02/10")
+
+    def test_04_write_tags_case_only_rename_and_batch_endpoint(self):
+        """Verify case-only rename on Windows preserves the file and batch-write-tags isolates errors."""
+        client = TestClient(app)
+
+        # Case-only rename test
+        case_dir = os.path.join(TEST_DIR, "case_test")
+        os.makedirs(case_dir, exist_ok=True)
+        case_src = os.path.join(case_dir, "artist - song.wav")
+        create_mock_wav(case_src)
+
+        resp = client.post("/api/write-tags", json={
+            "file_path": case_src,
+            "metadata": {"title": "Song", "artist": "Artist"},
+            "organize": True,
+            "organize_pattern": "{artist} - {title}",
+        })
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data["success"])
+        expected_dst = os.path.abspath(os.path.join(case_dir, "Artist - Song.wav"))
+        self.assertTrue(os.path.exists(expected_dst), "Case-only renamed file must still exist on disk")
+
+        # Batch write tags test with two valid files and one invalid path
+        batch_dir = os.path.join(TEST_DIR, "batch_test")
+        os.makedirs(batch_dir, exist_ok=True)
+        song1 = os.path.join(batch_dir, "track1.wav")
+        song2 = os.path.join(batch_dir, "track2.wav")
+        create_mock_wav(song1)
+        create_mock_wav(song2)
+
+        batch_resp = client.post("/api/batch-write-tags", json={
+            "items": [
+                {
+                    "file_path": song1,
+                    "metadata": {"title": "First Track", "artist": "Alpha", "year": 2023, "track_number": "01/02"},
+                    "organize": True,
+                    "organize_pattern": "{artist} - {title}",
+                },
+                {
+                    "file_path": os.path.join(batch_dir, "missing.wav"),
+                    "metadata": {"title": "Missing", "artist": "Nobody"},
+                    "organize": True,
+                    "organize_pattern": "{artist} - {title}",
+                },
+                {
+                    "file_path": song2,
+                    "metadata": {"title": "Second Track", "artist": "Beta", "year": None},
+                    "organize": True,
+                    "organize_pattern": "{artist} - {title}",
+                },
+            ]
+        })
+        self.assertEqual(batch_resp.status_code, 200)
+        bdata = batch_resp.json()
+        self.assertFalse(bdata["success"])
+        self.assertEqual(bdata["succeeded"], 2)
+        self.assertEqual(bdata["failed"], 1)
+        self.assertTrue(os.path.exists(os.path.join(batch_dir, "Alpha - First Track.wav")))
+        self.assertTrue(os.path.exists(os.path.join(batch_dir, "Beta - Second Track.wav")))
 
 if __name__ == "__main__":
     unittest.main()

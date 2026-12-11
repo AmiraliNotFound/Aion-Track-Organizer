@@ -21,7 +21,7 @@ import {
   ArrowDown
 } from 'lucide-react';
 
-const API_BASE = 'http://localhost:8000/api';
+const API_BASE = import.meta.env.DEV ? 'http://localhost:8000/api' : '/api';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('organizer');
@@ -378,7 +378,7 @@ export default function App() {
     setBatchProgress({ current: 0, total: selectedOrganizerFiles.length, text: 'Preparing batch identification...' });
     
     let count = 0;
-    const newMatches = { ...batchMatches };
+    let matchedCount = 0;
     
     for (const filePath of selectedOrganizerFiles) {
       count++;
@@ -398,18 +398,25 @@ export default function App() {
             use_gemini_final: useGeminiFinal 
           })
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (res.ok && data.success) {
-          newMatches[filePath] = data.metadata;
+          matchedCount++;
+          setBatchMatches(prev => ({ ...prev, [filePath]: data.metadata }));
+        } else {
+          console.error(`Batch identify failed for ${filePath}:`, data.detail || res.statusText);
         }
       } catch (err) {
         console.error(`Batch identify failed for ${filePath}:`, err);
       }
     }
     
-    setBatchMatches(newMatches);
     setBatchState('idle');
-    showStatus(`Identified ${Object.keys(newMatches).length} track(s) successfully`, 'success');
+    showStatus(
+      matchedCount > 0
+        ? `Identified ${matchedCount} of ${selectedOrganizerFiles.length} track(s) successfully`
+        : 'Could not identify any of the selected tracks',
+      matchedCount > 0 ? 'success' : 'warning'
+    );
   };
 
   const runBatchSave = async () => {
@@ -423,6 +430,10 @@ export default function App() {
     setBatchProgress({ current: 0, total: filesToSave.length, text: 'Applying batch updates...' });
     
     let count = 0;
+    const succeededFiles = [];
+    const failedFiles = [];
+    let moveWarnings = 0;
+
     for (const filePath of filesToSave) {
       count++;
       setBatchProgress(prev => ({ 
@@ -431,36 +442,76 @@ export default function App() {
         text: `Saving tags for track ${count} of ${filesToSave.length}...` 
       }));
       
-      const metadata = batchMatches[filePath];
+      const fileObj = files.find(f => f.file_path === filePath);
+      const existingTags = fileObj?.tags || {};
+      const proposed = batchMatches[filePath];
+      const mergedMetadata = { ...existingTags };
+      Object.entries(proposed).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && v !== '') {
+          mergedMetadata[k] = v;
+        }
+      });
+
       try {
         const payload = {
           file_path: filePath,
-          metadata: metadata,
-          cover_url: metadata.cover_url || null,
-          organize: organizeEnabled,
-          organize_pattern: organizePattern,
+          metadata: mergedMetadata,
+          cover_url: mergedMetadata.cover_url || null,
+          organize: true,
+          organize_pattern: organizeEnabled
+            ? (organizePattern || "{artist}/{album} ({year})/{track_number:02d} - {title}")
+            : "{artist} - {title}",
           output_directory: customOutDir || null
         };
         
-        await fetch(`${API_BASE}/write-tags`, {
+        const res = await fetch(`${API_BASE}/write-tags`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success) {
+          succeededFiles.push(filePath);
+          if (data.move_error) {
+            moveWarnings++;
+            console.warn(`Batch move warning for ${filePath}:`, data.move_error);
+          }
+        } else {
+          const errorDetail = data.detail || res.statusText || 'Failed to save tags';
+          failedFiles.push({ filePath, error: errorDetail });
+          console.error(`Batch save failed for ${filePath}:`, errorDetail);
+        }
       } catch (err) {
+        failedFiles.push({ filePath, error: err.message || 'Network error' });
         console.error(`Batch save failed for ${filePath}:`, err);
       }
     }
     
-    // Clear batch matches for saved files
-    const remainingMatches = { ...batchMatches };
-    filesToSave.forEach(f => delete remainingMatches[f]);
-    setBatchMatches(remainingMatches);
+    // Clear batch matches and selection only for succeeded files so failed ones can be retried
+    if (succeededFiles.length > 0) {
+      setBatchMatches(prev => {
+        const next = { ...prev };
+        succeededFiles.forEach(f => delete next[f]);
+        return next;
+      });
+      setSelectedOrganizerFiles(prev => prev.filter(f => !succeededFiles.includes(f)));
+    }
     
-    setSelectedOrganizerFiles([]);
     setBatchState('idle');
-    showStatus('Batch metadata applied successfully!', 'success');
-    performScan(scanPath);
+    if (failedFiles.length === 0 && moveWarnings === 0) {
+      showStatus(`Applied metadata to ${succeededFiles.length} track(s) successfully!`, 'success');
+    } else if (succeededFiles.length > 0) {
+      showStatus(
+        `Applied ${succeededFiles.length} track(s), ${failedFiles.length} failed${moveWarnings ? `, ${moveWarnings} rename warning(s)` : ''}`,
+        'warning'
+      );
+    } else {
+      showStatus(`Batch apply failed: ${failedFiles[0]?.error || 'Unknown error'}`, 'error');
+    }
+
+    if (succeededFiles.length > 0) {
+      performScan(scanPath);
+    }
   };
 
   // Scan directory on load if path exists in localstorage
@@ -572,7 +623,15 @@ export default function App() {
       const data = await res.json();
 
       if (res.ok && data.success) {
-        showStatus('Tags saved successfully!', 'success');
+        const savedPath = selectedFile.file_path;
+        setBatchMatches(prev => {
+          if (!prev[savedPath]) return prev;
+          const next = { ...prev };
+          delete next[savedPath];
+          return next;
+        });
+        setSelectedOrganizerFiles(prev => prev.filter(p => p !== savedPath));
+        showStatus(data.move_error ? `Tags saved, but file move failed: ${data.move_error}` : 'Tags saved successfully!', data.move_error ? 'warning' : 'success');
         setShowDiffModal(false);
         // Refresh scanned files
         performScan(scanPath);

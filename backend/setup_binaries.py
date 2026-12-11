@@ -5,13 +5,34 @@ import zipfile
 import io
 import shutil
 
-BIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin")
-FPCALC_PATH = os.path.join(BIN_DIR, "fpcalc.exe" if sys.platform == "win32" else "fpcalc")
+def _resolve_fpcalc_paths():
+    exe_name = "fpcalc.exe" if sys.platform == "win32" else "fpcalc"
+    candidates = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            candidates.append(os.path.join(meipass, "backend", "bin", exe_name))
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates.append(os.path.join(exe_dir, "bin", exe_name))
+        default_dir = os.path.join(exe_dir, "bin")
+    else:
+        default_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin")
+        candidates.append(os.path.join(default_dir, exe_name))
+    return default_dir, os.path.join(default_dir, exe_name), candidates
+
+BIN_DIR, FPCALC_PATH, _FPCALC_CANDIDATES = _resolve_fpcalc_paths()
+
+def get_fpcalc_path():
+    for candidate in _FPCALC_CANDIDATES:
+        if os.path.exists(candidate):
+            return candidate
+    return FPCALC_PATH
 
 def download_fpcalc():
-    if os.path.exists(FPCALC_PATH):
-        print(f"fpcalc is already present at: {FPCALC_PATH}")
-        return FPCALC_PATH
+    for candidate in _FPCALC_CANDIDATES:
+        if os.path.exists(candidate):
+            print(f"fpcalc is already present at: {candidate}")
+            return candidate
 
     print("fpcalc not found. Downloading AcoustID Chromaprint binaries...")
     os.makedirs(BIN_DIR, exist_ok=True)

@@ -8,6 +8,28 @@ from mutagen.mp4 import MP4, MP4Cover
 from mutagen.wave import WAVE
 from mutagen.asf import ASF  # WMA support (optional but nice)
 
+
+def _clean_tag_str(value) -> str:
+    """Safely converts a metadata value to string, turning None into ''."""
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _parse_pair_tag(value) -> tuple[int, int]:
+    """Parses track/disc strings like '01/12' or '3' into (num, total) int tuples."""
+    if value is None or value == "":
+        return (0, 0)
+    parts = str(value).split("/")
+    first_digits = re.findall(r'\d+', parts[0]) if parts[0] else []
+    num = int(first_digits[0]) if first_digits else 0
+    total = 0
+    if len(parts) > 1 and parts[1]:
+        second_digits = re.findall(r'\d+', parts[1])
+        total = int(second_digits[0]) if second_digits else 0
+    return (num, total)
+
+
 # --- LRC SYNCED LYRICS PARSER ---
 
 def parse_lrc(lrc_text):
@@ -209,31 +231,31 @@ def write_tags(file_path, tag_data, cover_bytes=None, cover_mime=None):
                 audio = None
             
             # Set basic tags
-            tags["TIT2"] = TIT2(encoding=Encoding.UTF8, text=[tag_data.get("title", "")])
-            tags["TPE1"] = TPE1(encoding=Encoding.UTF8, text=[tag_data.get("artist", "")])
-            tags["TALB"] = TALB(encoding=Encoding.UTF8, text=[tag_data.get("album", "")])
-            tags["TPE2"] = TPE2(encoding=Encoding.UTF8, text=[tag_data.get("album_artist", "")])
+            tags["TIT2"] = TIT2(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("title"))])
+            tags["TPE1"] = TPE1(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("artist"))])
+            tags["TALB"] = TALB(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("album"))])
+            tags["TPE2"] = TPE2(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("album_artist"))])
             
             # TDRC for ID3v2.4
-            tags["TDRC"] = TDRC(encoding=Encoding.UTF8, text=[tag_data.get("year", "")])
+            tags["TDRC"] = TDRC(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("year"))])
             
-            tags["TRCK"] = TRCK(encoding=Encoding.UTF8, text=[tag_data.get("track_number", "")])
-            tags["TPOS"] = TPOS(encoding=Encoding.UTF8, text=[tag_data.get("disc_number", "")])
-            tags["TCON"] = TCON(encoding=Encoding.UTF8, text=[tag_data.get("genre", "")])
+            tags["TRCK"] = TRCK(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("track_number"))])
+            tags["TPOS"] = TPOS(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("disc_number"))])
+            tags["TCON"] = TCON(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("genre"))])
             if tag_data.get("bpm"):
-                tags["TBPM"] = TBPM(encoding=Encoding.UTF8, text=[str(tag_data["bpm"])])
+                tags["TBPM"] = TBPM(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("bpm"))])
             if tag_data.get("key"):
-                tags["TKEY"] = TKEY(encoding=Encoding.UTF8, text=[str(tag_data["key"])])
+                tags["TKEY"] = TKEY(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("key"))])
             
             # Unsynced lyrics (USLT)
-            lyrics = tag_data.get("lyrics", "")
+            lyrics = _clean_tag_str(tag_data.get("lyrics"))
             if lyrics:
                 # Remove old USLT frames
                 tags.delall("USLT")
                 tags["USLT"] = USLT(encoding=Encoding.UTF8, lang="eng", desc="Lyrics", text=lyrics)
             
             # Synced lyrics (SYLT)
-            synced_lrc = tag_data.get("synced_lyrics", "")
+            synced_lrc = _clean_tag_str(tag_data.get("synced_lyrics"))
             if synced_lrc:
                 sync_points = parse_lrc(synced_lrc)
                 if sync_points:
@@ -267,21 +289,23 @@ def write_tags(file_path, tag_data, cover_bytes=None, cover_mime=None):
         elif ext == ".flac":
             audio = FLAC(file_path)
             
-            audio["title"] = [tag_data.get("title", "")]
-            audio["artist"] = [tag_data.get("artist", "")]
-            audio["album"] = [tag_data.get("album", "")]
-            audio["albumartist"] = [tag_data.get("album_artist", "")]
-            audio["date"] = [tag_data.get("year", "")]
-            audio["tracknumber"] = [tag_data.get("track_number", "")]
-            audio["discnumber"] = [tag_data.get("disc_number", "")]
-            audio["genre"] = [tag_data.get("genre", "")]
+            audio["title"] = [_clean_tag_str(tag_data.get("title"))]
+            audio["artist"] = [_clean_tag_str(tag_data.get("artist"))]
+            audio["album"] = [_clean_tag_str(tag_data.get("album"))]
+            audio["albumartist"] = [_clean_tag_str(tag_data.get("album_artist"))]
+            audio["date"] = [_clean_tag_str(tag_data.get("year"))]
+            audio["tracknumber"] = [_clean_tag_str(tag_data.get("track_number"))]
+            audio["discnumber"] = [_clean_tag_str(tag_data.get("disc_number"))]
+            audio["genre"] = [_clean_tag_str(tag_data.get("genre"))]
             
             # Lyrics
-            if tag_data.get("lyrics"):
-                audio["lyrics"] = [tag_data.get("lyrics", "")]
-            if tag_data.get("synced_lyrics"):
+            lyrics = _clean_tag_str(tag_data.get("lyrics"))
+            if lyrics:
+                audio["lyrics"] = [lyrics]
+            synced_lrc = _clean_tag_str(tag_data.get("synced_lyrics"))
+            if synced_lrc:
                 # Write to standard lyrics tags for LRC
-                audio["lyrics-lrc"] = [tag_data.get("synced_lyrics", "")]
+                audio["lyrics-lrc"] = [synced_lrc]
                 
             # Cover art
             if cover_bytes:
@@ -299,27 +323,25 @@ def write_tags(file_path, tag_data, cover_bytes=None, cover_mime=None):
         elif ext in [".m4a", ".mp4"]:
             audio = MP4(file_path)
             
-            audio["\xa9nam"] = [tag_data.get("title", "")]
-            audio["\xa9ART"] = [tag_data.get("artist", "")]
-            audio["\xa9alb"] = [tag_data.get("album", "")]
-            audio["aART"] = [tag_data.get("album_artist", "")]
-            audio["\xa9day"] = [tag_data.get("year", "")]
+            audio["\xa9nam"] = [_clean_tag_str(tag_data.get("title"))]
+            audio["\xa9ART"] = [_clean_tag_str(tag_data.get("artist"))]
+            audio["\xa9alb"] = [_clean_tag_str(tag_data.get("album"))]
+            audio["aART"] = [_clean_tag_str(tag_data.get("album_artist"))]
+            audio["\xa9day"] = [_clean_tag_str(tag_data.get("year"))]
             
-            # Track parsing: (track_num, total_tracks)
-            track_num = int(tag_data.get("track_number") or 0)
-            audio["trkn"] = [(track_num, 0)]
+            # Track and disc parsing: (num, total)
+            audio["trkn"] = [_parse_pair_tag(tag_data.get("track_number"))]
+            audio["disk"] = [_parse_pair_tag(tag_data.get("disc_number"))]
             
-            # Disc parsing: (disc_num, total_discs)
-            disc_num = int(tag_data.get("disc_number") or 0)
-            audio["disk"] = [(disc_num, 0)]
-            
-            audio["\xa9gen"] = [tag_data.get("genre", "")]
+            audio["\xa9gen"] = [_clean_tag_str(tag_data.get("genre"))]
             
             # Lyrics
-            if tag_data.get("lyrics"):
-                audio["\xa9lyr"] = [tag_data.get("lyrics", "")]
-            if tag_data.get("synced_lyrics"):
-                audio["lyrics-lrc"] = [tag_data.get("synced_lyrics", "")]
+            lyrics = _clean_tag_str(tag_data.get("lyrics"))
+            if lyrics:
+                audio["\xa9lyr"] = [lyrics]
+            synced_lrc = _clean_tag_str(tag_data.get("synced_lyrics"))
+            if synced_lrc:
+                audio["lyrics-lrc"] = [synced_lrc]
                 
             # Cover art
             if cover_bytes:
@@ -342,21 +364,21 @@ def write_tags(file_path, tag_data, cover_bytes=None, cover_mime=None):
                 tags = ID3(file_path)
                 audio = None
                 
-            tags["TIT2"] = TIT2(encoding=Encoding.UTF8, text=[tag_data.get("title", "")])
-            tags["TPE1"] = TPE1(encoding=Encoding.UTF8, text=[tag_data.get("artist", "")])
-            tags["TALB"] = TALB(encoding=Encoding.UTF8, text=[tag_data.get("album", "")])
-            tags["TPE2"] = TPE2(encoding=Encoding.UTF8, text=[tag_data.get("album_artist", "")])
-            tags["TDRC"] = TDRC(encoding=Encoding.UTF8, text=[tag_data.get("year", "")])
-            tags["TRCK"] = TRCK(encoding=Encoding.UTF8, text=[tag_data.get("track_number", "")])
-            tags["TPOS"] = TPOS(encoding=Encoding.UTF8, text=[tag_data.get("disc_number", "")])
-            tags["TCON"] = TCON(encoding=Encoding.UTF8, text=[tag_data.get("genre", "")])
+            tags["TIT2"] = TIT2(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("title"))])
+            tags["TPE1"] = TPE1(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("artist"))])
+            tags["TALB"] = TALB(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("album"))])
+            tags["TPE2"] = TPE2(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("album_artist"))])
+            tags["TDRC"] = TDRC(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("year"))])
+            tags["TRCK"] = TRCK(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("track_number"))])
+            tags["TPOS"] = TPOS(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("disc_number"))])
+            tags["TCON"] = TCON(encoding=Encoding.UTF8, text=[_clean_tag_str(tag_data.get("genre"))])
             
-            lyrics = tag_data.get("lyrics", "")
+            lyrics = _clean_tag_str(tag_data.get("lyrics"))
             if lyrics:
                 tags.delall("USLT")
                 tags["USLT"] = USLT(encoding=Encoding.UTF8, lang="eng", desc="Lyrics", text=lyrics)
                 
-            synced_lrc = tag_data.get("synced_lyrics", "")
+            synced_lrc = _clean_tag_str(tag_data.get("synced_lyrics"))
             if synced_lrc:
                 sync_points = parse_lrc(synced_lrc)
                 if sync_points:

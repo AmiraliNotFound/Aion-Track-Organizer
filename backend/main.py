@@ -1,9 +1,13 @@
 import os
+import sys
 os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
 import re
 import shutil
+import uuid
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from typing import Optional, Dict, Any
 from contextlib import asynccontextmanager
@@ -76,6 +80,9 @@ class TagWriteRequest(BaseModel):
     organize_pattern: Optional[str] = "{artist}/{album} ({year})/{track_number:02d} - {title}"
     output_directory: Optional[str] = None
 
+class BatchTagWriteRequest(BaseModel):
+    items: list[TagWriteRequest]
+
 class ConvertRequest(BaseModel):
     file_path: str
     target_format: str
@@ -110,6 +117,7 @@ def build_organized_path(base_dir, pattern, metadata, extension):
     Builds a path based on a template like {artist}/{album} ({year})/{track_number} - {title}
     and sanitizes each level.
     """
+    pattern = pattern or "{artist} - {title}"
     # Standardize metadata values
     title = clean_filename_segment(metadata.get("title") or "Unknown Title")
     artist = clean_filename_segment(metadata.get("artist") or "Unknown Artist")
@@ -586,11 +594,24 @@ def identify_track(req: IdentifyRequest):
     
     return {"success": True, "metadata": proposed_metadata, "method": "tiered_consensus"}
 
-@app.post("/api/write-tags")
-def write_tags_endpoint(req: TagWriteRequest):
-    """
-    Downloads cover art (if needed), writes all metadata, and optionally reorganizes/moves the file.
-    """
+def _safe_move_file(src_path: str, dst_path: str) -> None:
+    """Moves src_path to dst_path, handling Windows case-only renames safely."""
+    src_abs = os.path.abspath(src_path)
+    dst_abs = os.path.abspath(dst_path)
+    is_same_file = os.path.exists(dst_abs) and os.path.normcase(src_abs) == os.path.normcase(dst_abs)
+
+    if is_same_file:
+        tmp_path = f"{src_abs}.tmp_{uuid.uuid4().hex}"
+        shutil.move(src_abs, tmp_path)
+        shutil.move(tmp_path, dst_abs)
+    else:
+        if os.path.exists(dst_abs):
+            os.remove(dst_abs)
+        shutil.move(src_abs, dst_abs)
+
+
+def _apply_tags_to_file(req: TagWriteRequest) -> dict:
+    """Downloads cover art, writes metadata tags, and optionally moves/renames the file."""
     file_path = req.file_path
     if not os.path.exists(file_path):
         raise HTTPException(status_code=400, detail="File does not exist")
@@ -610,47 +631,84 @@ def write_tags_endpoint(req: TagWriteRequest):
 
     # Step 3: Handle Optional File Organization (Moving / Renaming)
     final_file_path = file_path
+    move_error = None
     if req.organize:
-        # Determine output directory base
         out_dir = req.output_directory or os.path.dirname(file_path)
         os.makedirs(out_dir, exist_ok=True)
-        
+
         ext = os.path.splitext(file_path)[1]
-        
-        # Calculate new path
         new_path = build_organized_path(out_dir, req.organize_pattern, req.metadata, ext)
-        
-        # Ensure target folder exists
         os.makedirs(os.path.dirname(new_path), exist_ok=True)
-        
-        # Move file if different
+
         if os.path.abspath(file_path) != os.path.abspath(new_path):
             print(f"Moving file: {file_path} -> {new_path}")
             try:
-                # If there was a sidecar LRC, move it too
                 lrc_old = os.path.splitext(file_path)[0] + ".lrc"
                 lrc_new = os.path.splitext(new_path)[0] + ".lrc"
-                
-                # Check for collisions
-                if os.path.exists(new_path):
-                    os.remove(new_path)
-                    
-                shutil.move(file_path, new_path)
+
+                _safe_move_file(file_path, new_path)
                 final_file_path = new_path
-                
-                if os.path.exists(lrc_old):
-                    if os.path.exists(lrc_new):
-                        os.remove(lrc_new)
-                    shutil.move(lrc_old, lrc_new)
+
+                if os.path.exists(lrc_old) and os.path.abspath(lrc_old) != os.path.abspath(lrc_new):
+                    _safe_move_file(lrc_old, lrc_new)
             except Exception as e:
-                print(f"Warning: Failed to move file: {e}")
-                # We don't crash here because tags are already written successfully
+                move_error = str(e)
+                print(f"Warning: Failed to move file: {move_error}")
+
+    result = {
+        "success": True,
+        "original_path": file_path,
+        "saved_path": final_file_path,
+        "moved": os.path.abspath(file_path) != os.path.abspath(final_file_path),
+    }
+    if move_error:
+        result["move_error"] = move_error
+    return result
+
+
+@app.post("/api/write-tags")
+def write_tags_endpoint(req: TagWriteRequest):
+    """
+    Downloads cover art (if needed), writes all metadata, and optionally reorganizes/moves the file.
+    """
+    return _apply_tags_to_file(req)
+
+
+@app.post("/api/batch-write-tags")
+def batch_write_tags_endpoint(req: BatchTagWriteRequest):
+    """
+    Applies metadata and optional file organization across multiple tracks,
+    isolating failures per item so valid tracks still complete.
+    """
+    results = []
+    succeeded = 0
+    failed = 0
+
+    for item in req.items:
+        try:
+            res = _apply_tags_to_file(item)
+            results.append(res)
+            succeeded += 1
+        except HTTPException as e:
+            failed += 1
+            results.append({
+                "success": False,
+                "original_path": item.file_path,
+                "error": e.detail,
+            })
+        except Exception as e:
+            failed += 1
+            results.append({
+                "success": False,
+                "original_path": item.file_path,
+                "error": str(e),
+            })
 
     return {
-        "success": True, 
-        "original_path": file_path, 
-        "saved_path": final_file_path, 
-        "moved": os.path.abspath(file_path) != os.path.abspath(final_file_path)
+        "success": failed == 0,
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
     }
 
 
@@ -809,3 +867,35 @@ def test_gemini_model(req: GeminiTestModelRequest):
             return {"success": False, "error": "Received empty response from model"}
     except Exception as e:
         return {"success": False, "error": str(e)}
+
+
+# --- SERVE BUILT FRONTEND STATIC FILES ---
+def _get_frontend_dist_dir():
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", "")
+        candidate = os.path.join(meipass, "frontend_dist")
+        if os.path.isdir(candidate):
+            return candidate
+    candidate = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend", "dist"))
+    if os.path.isdir(candidate):
+        return candidate
+    return None
+
+_FRONTEND_DIST = _get_frontend_dist_dir()
+if _FRONTEND_DIST:
+    _assets_dir = os.path.join(_FRONTEND_DIST, "assets")
+    if os.path.isdir(_assets_dir):
+        app.mount("/assets", StaticFiles(directory=_assets_dir), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_frontend(full_path: str):
+        if full_path.startswith("api/") or full_path == "api":
+            raise HTTPException(status_code=404, detail="API endpoint not found")
+        if full_path:
+            requested_file = os.path.abspath(os.path.join(_FRONTEND_DIST, full_path))
+            if requested_file.startswith(os.path.abspath(_FRONTEND_DIST)) and os.path.isfile(requested_file):
+                return FileResponse(requested_file)
+        index_html = os.path.join(_FRONTEND_DIST, "index.html")
+        if os.path.isfile(index_html):
+            return FileResponse(index_html)
+        raise HTTPException(status_code=404, detail="Frontend build not found")

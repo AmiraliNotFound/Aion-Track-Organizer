@@ -8,13 +8,19 @@ import requests
 import google.generativeai as genai
 from dotenv import load_dotenv
 
-# Try loading from backend/.env, then root .env
-env_backend = os.path.abspath(os.path.join(os.path.dirname(__file__), ".env"))
-env_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env"))
-if os.path.exists(env_backend):
-    load_dotenv(dotenv_path=env_backend, override=True)
-elif os.path.exists(env_root):
-    load_dotenv(dotenv_path=env_root, override=True)
+# Try loading .env next to executable (frozen), CWD, backend/.env, then root .env
+_env_candidates = []
+if getattr(sys, "frozen", False):
+    _env_candidates.append(os.path.join(os.path.dirname(os.path.abspath(sys.executable)), ".env"))
+_env_candidates.extend([
+    os.path.abspath(os.path.join(os.getcwd(), ".env")),
+    os.path.abspath(os.path.join(os.path.dirname(__file__), ".env")),
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env")),
+])
+for _env_path in _env_candidates:
+    if os.path.exists(_env_path):
+        load_dotenv(dotenv_path=_env_path, override=True)
+        break
 
 # Setup Gemini API Key if available
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -364,8 +370,8 @@ def gemini_referee_consensus(sources, current_meta, fallback_models=None):
     return None
 
 # Get path to fpcalc binary
-BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
-FPCALC_PATH = os.path.join(BACKEND_DIR, "bin", "fpcalc.exe" if sys.platform == "win32" else "fpcalc")
+from backend.setup_binaries import get_fpcalc_path
+FPCALC_PATH = get_fpcalc_path()
 if not os.path.exists(FPCALC_PATH):
     # Fallback to system PATH if the local one wasn't downloaded yet
     FPCALC_PATH = "fpcalc"
