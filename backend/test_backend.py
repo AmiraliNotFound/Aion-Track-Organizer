@@ -204,5 +204,210 @@ class TestAudioBackend(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(batch_dir, "Alpha - First Track.wav")))
         self.assertTrue(os.path.exists(os.path.join(batch_dir, "Beta - Second Track.wav")))
 
+    def test_05_providers_status_and_scan_mtime(self):
+        """Verify /api/providers/status returns provider readiness without secrets and /api/scan includes mtime."""
+        client = TestClient(app)
+
+        resp = client.get("/api/providers/status")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data["success"])
+        providers = {p["id"]: p for p in data["providers"]}
+        expected_ids = {
+            "acoustid", "musicbrainz", "itunes", "spotify", "vgmdb",
+            "theaudiodb", "lastfm", "discogs", "coverartarchive",
+            "gemini_referee", "lrclib", "genius", "gemini_final_aggregator",
+        }
+        self.assertEqual(set(providers.keys()), expected_ids)
+        allowed_statuses = {"ready", "public_fallback", "missing_key", "missing_binary"}
+        for p in providers.values():
+            self.assertIn(p["status"], allowed_statuses)
+            self.assertNotIn("api_key", p)
+            self.assertNotIn("secret", p)
+
+        scan_dir = os.path.join(TEST_DIR, "scan_test")
+        os.makedirs(scan_dir, exist_ok=True)
+        create_mock_wav(os.path.join(scan_dir, "scan_song.wav"))
+        scan_resp = client.get("/api/scan", params={"path": scan_dir})
+        self.assertEqual(scan_resp.status_code, 200)
+        scan_data = scan_resp.json()
+        self.assertTrue(scan_data["success"])
+        self.assertEqual(len(scan_data["files"]), 1)
+        self.assertIn("mtime", scan_data["files"][0])
+        self.assertIsInstance(scan_data["files"][0]["mtime"], float)
+
+    def test_06_audio_stream_endpoint(self):
+        """Verify /api/audio streams supported audio files and rejects non-audio files."""
+        client = TestClient(app)
+
+        wav_path = os.path.join(TEST_DIR, "stream_test.wav")
+        create_mock_wav(wav_path)
+        resp = client.get("/api/audio", params={"path": wav_path})
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.headers.get("content-type", "").startswith("audio/wav"))
+        self.assertGreater(len(resp.content), 44)
+
+        env_path = os.path.abspath(os.path.join(os.path.dirname(__file__), ".env.example"))
+        bad_resp = client.get("/api/audio", params={"path": env_path})
+        self.assertEqual(bad_resp.status_code, 400)
+
+    def test_07_delete_files_endpoint(self):
+        """Verify /api/delete-files removes audio files + sidecar .lrc and blocks non-audio files."""
+        client = TestClient(app)
+
+        del_dir = os.path.join(TEST_DIR, "delete_test")
+        os.makedirs(del_dir, exist_ok=True)
+        wav_path = os.path.join(del_dir, "to_delete.wav")
+        lrc_path = os.path.join(del_dir, "to_delete.lrc")
+        create_mock_wav(wav_path)
+        with open(lrc_path, "w", encoding="utf-8") as f:
+            f.write("[00:01.00]test")
+
+        env_path = os.path.abspath(os.path.join(os.path.dirname(__file__), ".env.example"))
+        resp = client.post("/api/delete-files", json={"file_paths": [wav_path, env_path]})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertFalse(data["success"])
+        self.assertEqual(len(data["deleted"]), 1)
+        self.assertEqual(len(data["failed"]), 1)
+        self.assertFalse(os.path.exists(wav_path))
+        self.assertFalse(os.path.exists(lrc_path))
+        self.assertTrue(os.path.exists(env_path))
+
+    def test_08_find_duplicates_and_default_gemini_models(self):
+        """Verify /api/find-duplicates detects exact & tag duplicates and DEFAULT_GEMINI_MODELS uses 3.8/3.5/lite."""
+        from backend.apis import DEFAULT_GEMINI_MODELS
+
+        self.assertIn("models/gemini-3.8-flash", DEFAULT_GEMINI_MODELS)
+        self.assertIn("models/gemini-3.5-flash", DEFAULT_GEMINI_MODELS)
+        self.assertIn("models/gemini-3.5-flash-lite", DEFAULT_GEMINI_MODELS)
+
+        client = TestClient(app)
+        dup_dir = os.path.join(TEST_DIR, "dup_test")
+        os.makedirs(dup_dir, exist_ok=True)
+
+        exact_a = os.path.join(dup_dir, "song.wav")
+        exact_b = os.path.join(dup_dir, "song (1).wav")
+        create_mock_wav(exact_a)
+        shutil.copyfile(exact_a, exact_b)
+
+        tag_a = os.path.join(dup_dir, "alpha.wav")
+        tag_b = os.path.join(dup_dir, "beta.wav")
+        create_mock_wav(tag_a)
+        create_mock_wav(tag_b)
+        write_tags(tag_a, {"title": "Shared Song", "artist": "Shared Artist", "album": "One"})
+        write_tags(tag_b, {"title": "Shared Song", "artist": "Shared Artist", "album": "Two", "lyrics": "Extra lyrics"})
+
+        resp = client.post("/api/find-duplicates", json={
+            "file_paths": [exact_a, exact_b, tag_a, tag_b]
+        })
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data["success"])
+        self.assertEqual(len(data["groups"]), 2)
+        self.assertEqual(data["duplicate_count"], 2)
+        for group in data["groups"]:
+            keeps = [f for f in group["files"] if f["recommended_keep"]]
+            self.assertEqual(len(keeps), 1)
+        exact_group = next(g for g in data["groups"] if g["reason"] == "Exact identical file")
+        self.assertEqual(exact_group["keep_path"], os.path.abspath(exact_a))
+
+    def test_09_manual_filename_rename_and_metadata_hints(self):
+        """Verify explicit new_file_name rename on /api/write-tags and metadata_hints on /api/identify."""
+        client = TestClient(app)
+
+        ren_dir = os.path.join(TEST_DIR, "rename_test")
+        os.makedirs(ren_dir, exist_ok=True)
+        src_wav = os.path.join(ren_dir, "old_name.wav")
+        create_mock_wav(src_wav)
+
+        # Test metadata_hints + skip_acoustid with empty pipeline
+        id_resp = client.post("/api/identify", json={
+            "file_path": src_wav,
+            "pipeline": [],
+            "skip_acoustid": True,
+            "metadata_hints": {
+                "title": "Hand Edited Title",
+                "artist": "Hand Edited Artist",
+                "album": "Custom Album",
+            },
+        })
+        self.assertEqual(id_resp.status_code, 200)
+        id_data = id_resp.json()
+        self.assertTrue(id_data["success"])
+        self.assertEqual(id_data["metadata"]["title"], "Hand Edited Title")
+        self.assertEqual(id_data["metadata"]["artist"], "Hand Edited Artist")
+        self.assertEqual(id_data["metadata"]["album"], "Custom Album")
+
+        # Test explicit new_file_name (including invalid chars stripped & extension normalized)
+        wr_resp = client.post("/api/write-tags", json={
+            "file_path": src_wav,
+            "metadata": {"title": "Hand Edited Title", "artist": "Hand Edited Artist"},
+            "new_file_name": "My: Custom? Track Name.wav",
+        })
+        self.assertEqual(wr_resp.status_code, 200)
+        wr_data = wr_resp.json()
+        self.assertTrue(wr_data["success"])
+        self.assertTrue(wr_data["moved"])
+        expected_path = os.path.abspath(os.path.join(ren_dir, "My Custom Track Name.wav"))
+        self.assertEqual(os.path.abspath(wr_data["saved_path"]), expected_path)
+        self.assertTrue(os.path.exists(expected_path))
+        self.assertFalse(os.path.exists(src_wav))
+
+    def test_10_strip_links_and_persian_to_english(self):
+        """Verify links/domains are stripped across tags/lyrics and Persian filenames become clean ASCII English."""
+        from backend.apis import strip_links_and_domains, persian_to_english
+        from backend.main import clean_filename_segment
+
+        self.assertEqual(strip_links_and_domains("My Song [Music-fa.com]"), "My Song")
+        self.assertEqual(strip_links_and_domains("Track - Nex1Music.ir"), "Track")
+        self.assertEqual(strip_links_and_domains("https://something.com/track Artist (www.site.ir)"), "Artist")
+        self.assertEqual(strip_links_and_domains("Download at somethingelse.ir"), "Download at")
+        self.assertEqual(
+            strip_links_and_domains("[00:12.34]First line\nsomethingelse.ir\n[00:18.50]Second line", preserve_newlines=True),
+            "[00:12.34]First line\n[00:18.50]Second line",
+        )
+
+        converted = persian_to_english("سلام تهران ۱۴۰۳")
+        self.assertTrue(converted.isascii())
+        self.assertIn("1403", converted)
+        self.assertNotIn("س", converted)
+
+        seg = clean_filename_segment("شادمهر عقیلی - آهنگ جدید [Nex1Music.ir]")
+        self.assertTrue(seg.isascii())
+        self.assertNotIn(".ir", seg.lower())
+        self.assertNotIn("nex1music", seg.lower())
+
+        client = TestClient(app)
+        fa_dir = os.path.join(TEST_DIR, "fa_test")
+        os.makedirs(fa_dir, exist_ok=True)
+        src_wav = os.path.join(fa_dir, "raw.wav")
+        create_mock_wav(src_wav)
+
+        wr_resp = client.post("/api/write-tags", json={
+            "file_path": src_wav,
+            "metadata": {
+                "title": "بهار [RadioJavan.com]",
+                "artist": "امیر - something.ir",
+                "album": "Test (www.example.com)",
+                "lyrics": "Line one\nhttps://spam.ir/lyrics\nLine two",
+            },
+            "new_file_name": "امیر - بهار [somethingelse.ir].wav",
+        })
+        self.assertEqual(wr_resp.status_code, 200)
+        wr_data = wr_resp.json()
+        self.assertTrue(wr_data["success"])
+        saved_path = wr_data["saved_path"]
+        saved_name = os.path.basename(saved_path)
+        self.assertTrue(saved_name.isascii(), f"Filename must be ASCII English: {saved_name}")
+        self.assertNotIn(".ir", saved_name.lower())
+        self.assertTrue(os.path.exists(saved_path))
+
+        tags = read_tags(saved_path)
+        self.assertNotIn("RadioJavan.com", tags["title"])
+        self.assertNotIn("something.ir", tags["artist"])
+        self.assertNotIn("example.com", tags["album"])
+        self.assertNotIn("spam.ir", tags["lyrics"])
+
 if __name__ == "__main__":
     unittest.main()

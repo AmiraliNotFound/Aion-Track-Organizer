@@ -2,6 +2,7 @@ import os
 import sys
 import re
 import json
+import unicodedata
 import subprocess
 import urllib.parse
 import requests
@@ -33,6 +34,15 @@ if GEMINI_API_KEY:
 # AcoustID public client ID (Users can override this in their .env)
 ACOUSTID_CLIENT_KEY = os.getenv("ACOUSTID_CLIENT_KEY", "8Wa5ZCcZ")
 
+# Default Gemini fallback priority (current API models: 3.8, 3.5, flash-lite, latest aliases)
+DEFAULT_GEMINI_MODELS = [
+    "models/gemini-3.8-flash",
+    "models/gemini-3.5-flash",
+    "models/gemini-3.5-flash-lite",
+    "models/gemini-flash-latest",
+    "models/gemini-flash-lite-latest",
+]
+
 def get_socks_proxies():
     proxy_env = os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY") or os.getenv("ALL_PROXY") or ""
     if "10808" in proxy_env or "10809" in proxy_env or "1080" in proxy_env or os.path.exists(r"C:\Program Files (x86)\Proxifier"):
@@ -50,10 +60,117 @@ def is_valid_key(key_str):
         return False
     return True
 
+_DOMAIN_TLD_RE = r'(?:com|ir|net|org|co|io|info|biz|me|tv|fm|cc|xyz|site|online|music|mp3|app|gg|uk|de|fr|ru|in|ca|au|us|eu|pro|club|fun|vip|top|link|ly|be)'
+_URL_RE = re.compile(r'(?:https?|ftp)://\S+', re.IGNORECASE)
+_WWW_RE = re.compile(r'\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#]\S*)?', re.IGNORECASE)
+_BARE_DOMAIN_RE = re.compile(
+    r'(?:^|(?<=[\s(\[{|_\-,/]))(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+'
+    + _DOMAIN_TLD_RE
+    + r'(?:\.[a-z]{2,3})?(?:[/?#]\S*)?(?=$|[\s)\]}|_\-,/\.])',
+    re.IGNORECASE,
+)
+
+
+def _strip_links_from_line(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _URL_RE.sub("", text)
+    cleaned = _WWW_RE.sub("", cleaned)
+    cleaned = _BARE_DOMAIN_RE.sub("", cleaned)
+    # Remove empty brackets/parens left behind after domain removal
+    for _ in range(2):
+        cleaned = re.sub(r'\(\s*\)|\[\s*\]|\{\s*\}', "", cleaned)
+    # Clean dangling separators left at edges or doubled up
+    cleaned = re.sub(r'\s*[\-|_•·]{2,}\s*', " - ", cleaned)
+    cleaned = re.sub(r'\s{2,}', " ", cleaned)
+    cleaned = re.sub(r'^[\s\-|_•·,]+|[\s\-|_•·,]+$', "", cleaned)
+    return cleaned.strip()
+
+
+def strip_links_and_domains(text, preserve_newlines: bool = False) -> str:
+    """Removes URLs, www links, and domain names (e.g. something.com, site.ir) from text."""
+    if not text or not isinstance(text, str):
+        return "" if text is None else str(text)
+    if not preserve_newlines:
+        return _strip_links_from_line(text)
+
+    cleaned_lines = []
+    for line in text.splitlines():
+        was_blank = not line.strip()
+        cleaned_line = _strip_links_from_line(line)
+        if cleaned_line or was_blank:
+            cleaned_lines.append(cleaned_line)
+    return "\n".join(cleaned_lines).strip()
+
+
+_PERSIAN_CHAR_MAP = {
+    "آ": "a", "ا": "a", "ب": "b", "پ": "p", "ت": "t", "ث": "s",
+    "ج": "j", "چ": "ch", "ح": "h", "خ": "kh", "د": "d", "ذ": "z",
+    "ر": "r", "ز": "z", "ژ": "zh", "س": "s", "ش": "sh", "ص": "s",
+    "ض": "z", "ط": "t", "ظ": "z", "غ": "gh", "ف": "f", "ق": "gh",
+    "ک": "k", "گ": "g", "ل": "l", "م": "m", "ن": "n",
+}
+
+_PERSIAN_NORMALIZE_TABLE = str.maketrans({
+    "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
+    "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
+    "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
+    "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
+    "ي": "ی", "ى": "ی", "ك": "ک", "ة": "ه",
+    "أ": "ا", "إ": "ا", "ؤ": "و", "ئ": "ی", "ء": "",
+    "ـ": "", "،": ",", "؛": ";", "؟": "?", "«": "", "»": "",
+    "\u200c": " ", "\u200f": "", "\u200e": "",
+})
+
+
+def _transliterate_persian_word(word: str) -> str:
+    # Strip Arabic diacritics
+    word = re.sub(r'[\u064b-\u065f\u0670]', '', word)
+    if not word:
+        return ""
+    out = []
+    n = len(word)
+    for i, ch in enumerate(word):
+        if ch in _PERSIAN_CHAR_MAP:
+            out.append(_PERSIAN_CHAR_MAP[ch])
+        elif ch == "ع":
+            out.append("a" if i == 0 else "")
+        elif ch == "و":
+            out.append("v" if i == 0 else "o")
+        elif ch == "ه":
+            out.append("eh" if (i == n - 1 and n > 1) else "h")
+        elif ch == "ی":
+            out.append("y" if i == 0 else "i")
+        else:
+            out.append(ch)
+    joined = "".join(out)
+    return joined.capitalize() if joined else ""
+
+
+def persian_to_english(text) -> str:
+    """Converts Persian/Arabic script and numerals into clean ASCII English text."""
+    if not text:
+        return ""
+    normalized = str(text).translate(_PERSIAN_NORMALIZE_TABLE)
+    parts = re.findall(
+        r'[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]+|[^\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]+',
+        normalized,
+    )
+    converted = []
+    for part in parts:
+        if re.match(r'^[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]+$', part):
+            converted.append(_transliterate_persian_word(part))
+        else:
+            converted.append(part)
+    ascii_text = unicodedata.normalize("NFKD", "".join(converted)).encode("ascii", "ignore").decode("ascii")
+    ascii_text = re.sub(r'\s{2,}', ' ', ascii_text).strip()
+    return ascii_text
+
+
 def standardize_title_case(text):
     if not text or not isinstance(text, str):
         return ""
-    text = text.strip()
+    text = strip_links_and_domains(text.strip())
     # Remove common download noise
     noise_patterns = [
         r'\s*[\(\[]?\s*official\s+(video|audio|music\s+video|hd|lyric\s+video)\s*[\)\]]?',
@@ -64,6 +181,7 @@ def standardize_title_case(text):
     ]
     for pat in noise_patterns:
         text = re.sub(pat, "", text, flags=re.IGNORECASE)
+    text = strip_links_and_domains(text)
     
     words = text.split()
     if not words:
@@ -85,6 +203,10 @@ def standardize_metadata(metadata):
     for key in ["title", "artist", "album", "album_artist", "genre"]:
         if metadata.get(key):
             metadata[key] = standardize_title_case(metadata[key])
+
+    for key in ["lyrics", "synced_lyrics"]:
+        if metadata.get(key):
+            metadata[key] = strip_links_and_domains(metadata[key], preserve_newlines=True)
 
     # Pad track number with leading zero (e.g., 01/12 instead of 1/12)
     if metadata.get("track_number"):
@@ -327,7 +449,7 @@ def gemini_referee_consensus(sources, current_meta, fallback_models=None):
         return None
         
     if not fallback_models:
-        fallback_models = ["models/gemini-2.0-flash", "models/gemini-1.5-flash"]
+        fallback_models = list(DEFAULT_GEMINI_MODELS)
         
     prompt = f"""
     You are an expert music metadata referee. I have fetched track metadata from multiple API sources.
@@ -339,7 +461,7 @@ def gemini_referee_consensus(sources, current_meta, fallback_models=None):
     Rules:
     1. Prefer official studio album names over live bootleg recordings or date-named albums (e.g. '2015-05-21: Chicago Theatre').
     2. Provide a clean, specific Genre (do not leave genre empty if it can be determined from Last.fm tags or artist knowledge).
-    3. Ensure Title, Artist, Album, Album Artist, Year, and Genre are accurate.
+    3. Ensure Title, Artist, Album, Album Artist, Year, and Genre are accurate and remove any website links or domains (e.g. *.com, *.ir, www.*).
     4. Respond ONLY with a valid JSON object containing keys: 'title', 'artist', 'album', 'album_artist', 'year', 'genre', 'track_number'.
     """
     
@@ -799,7 +921,7 @@ def gemini_correct_compilation(title, artist, current_album, harvested_candidate
         return None
         
     if not fallback_models:
-        fallback_models = ["models/gemini-2.0-flash", "models/gemini-1.5-flash"]
+        fallback_models = list(DEFAULT_GEMINI_MODELS)
 
     candidates_str = ""
     if harvested_candidates:
@@ -871,7 +993,7 @@ def gemini_extract_metadata(filename, folder_name="", file_tags=None, fallback_m
         return None, "Gemini API key not configured in .env"
         
     if not fallback_models:
-        fallback_models = ["models/gemini-2.0-flash", "models/gemini-1.5-flash"]
+        fallback_models = list(DEFAULT_GEMINI_MODELS)
         
     prompt = f"""
     You are an expert music archivist. I have a music file with a messy file name and folder path.
@@ -884,7 +1006,7 @@ def gemini_extract_metadata(filename, folder_name="", file_tags=None, fallback_m
     
     Rules:
     1. Deduce the correct Title, Artist, Album, Year, and Genre.
-    2. Clean up any download noise (e.g. '128kbps', 'Official Video', 'yt5s.com', 'MP3', brackets, hyphens).
+    2. Clean up any download noise, website links, or domains (e.g. '128kbps', 'Official Video', '*.com', '*.ir', 'www.*', 'MP3', brackets, hyphens).
     3. If you aren't sure, provide your best guess based on web music knowledge.
     4. Respond ONLY with a valid JSON object containing these keys: 'title', 'artist', 'album', 'year', 'genre'. Do not write markdown tags around the JSON.
     """
@@ -1042,7 +1164,7 @@ def gemini_final_aggregator(harvested_data, priority_list, fallback_models=None)
         return None, "Gemini API key not configured"
         
     if not fallback_models:
-        fallback_models = ["models/gemini-2.0-flash", "models/gemini-1.5-flash"]
+        fallback_models = list(DEFAULT_GEMINI_MODELS)
         
     # Simplify the harvested data so we don't blow up context limits
     # We'll drop base64 strings or gigantic metadata fields and keep only relevant fields
@@ -1067,7 +1189,7 @@ def gemini_final_aggregator(harvested_data, priority_list, fallback_models=None)
     Rules:
     1. Resolve conflicts based on the priority order. If the highest priority source has a field, use it.
     2. If the highest priority source is missing a field, fall back to the next highest priority source that has it.
-    3. Ensure title casing is perfectly clean.
+    3. Ensure title casing is perfectly clean and remove any website links or domains (e.g. *.com, *.ir, www.*).
     4. Keep the highest resolution cover art URL (typically iTunes 1000x1000 or Cover Art Archive).
     5. Preserve detailed track numbers (e.g. '02/12' containing total tracks) and disc numbers (e.g. '1/2' containing total discs) if they are present in the source candidate data.
     6. If a full date (YYYY-MM-DD) is available in a high-priority source, preserve it in the 'year' field rather than simplifying it to YYYY.

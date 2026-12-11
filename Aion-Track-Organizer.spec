@@ -1,8 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_submodules
 
-datas = [('D:/MUSICS/Aion-Track-Organizer/frontend/dist', 'frontend_dist')]
+datas = [(os.path.join(SPECPATH, 'frontend', 'dist'), 'frontend_dist')]
+_local_env = os.path.join(SPECPATH, 'backend', '.env')
+if os.path.exists(_local_env):
+    datas.append((_local_env, '.'))
 hiddenimports = ['anyio._backends._asyncio', 'backend.main', 'backend.apis', 'backend.tagger', 'backend.converter', 'backend.setup_binaries']
 datas += collect_data_files('certifi')
 hiddenimports += collect_submodules('uvicorn')
@@ -11,8 +15,8 @@ hiddenimports += collect_submodules('mutagen')
 
 a = Analysis(
     ['launcher.py'],
-    pathex=['D:/MUSICS/Aion-Track-Organizer'],
-    binaries=[('D:/MUSICS/Aion-Track-Organizer/backend/bin/fpcalc.exe', 'backend/bin')],
+    pathex=[SPECPATH],
+    binaries=[(os.path.join(SPECPATH, 'backend', 'bin', 'fpcalc.exe'), 'backend/bin')],
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

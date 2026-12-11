@@ -4,6 +4,7 @@ os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
 import re
 import shutil
 import uuid
+import hashlib
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -34,7 +35,10 @@ from backend.apis import (
     search_vgmdb,
     get_genius_lyrics,
     get_theaudiodb_data,
-    gemini_final_aggregator
+    gemini_final_aggregator,
+    DEFAULT_GEMINI_MODELS,
+    strip_links_and_domains,
+    persian_to_english,
 )
 
 # --- STARTUP LIFESPAN ---
@@ -59,8 +63,18 @@ app.add_middleware(
 
 
 # --- GLOBAL APP STATE ---
-_env_models = os.getenv("GEMINI_FALLBACK_MODELS", "models/gemini-2.0-flash,models/gemini-1.5-flash")
-GEMINI_MODELS_FALLBACK_LIST = [m.strip() for m in _env_models.split(",") if m.strip()]
+_LEGACY_RETIRED_GEMINI_MODELS = {
+    "models/gemini-2.0-flash",
+    "models/gemini-1.5-flash",
+    "models/gemini-1.5-flash-8b",
+    "models/gemini-1.5-pro",
+}
+_env_models = os.getenv("GEMINI_FALLBACK_MODELS", "")
+_parsed_env_models = [m.strip() for m in _env_models.split(",") if m.strip()]
+if not _parsed_env_models or all(m in _LEGACY_RETIRED_GEMINI_MODELS for m in _parsed_env_models):
+    GEMINI_MODELS_FALLBACK_LIST = list(DEFAULT_GEMINI_MODELS)
+else:
+    GEMINI_MODELS_FALLBACK_LIST = _parsed_env_models
 
 
 
@@ -71,6 +85,8 @@ class IdentifyRequest(BaseModel):
     query: Optional[str] = None
     pipeline: Optional[list[str]] = None
     use_gemini_final: Optional[bool] = False
+    metadata_hints: Optional[Dict[str, Any]] = None
+    skip_acoustid: Optional[bool] = False
 
 class TagWriteRequest(BaseModel):
     file_path: str
@@ -79,6 +95,7 @@ class TagWriteRequest(BaseModel):
     organize: Optional[bool] = False
     organize_pattern: Optional[str] = "{artist}/{album} ({year})/{track_number:02d} - {title}"
     output_directory: Optional[str] = None
+    new_file_name: Optional[str] = None
 
 class BatchTagWriteRequest(BaseModel):
     items: list[TagWriteRequest]
@@ -99,18 +116,27 @@ class GeminiConfigRequest(BaseModel):
 class GeminiTestModelRequest(BaseModel):
     model_name: str
 
+class DeleteFilesRequest(BaseModel):
+    file_paths: list[str]
+
+class FindDuplicatesRequest(BaseModel):
+    file_paths: list[str]
+
 
 # --- FILENAME SANITIZATION FOR WINDOWS ---
 
 def clean_filename_segment(segment):
-    """
-    Removes invalid characters for Windows paths: \ / : * ? " < > |
+    r"""
+    Strips links/domains, converts Persian text to English, and removes invalid characters for Windows paths: \ / : * ? " < > |
     """
     if not segment:
         return "Unknown"
-    # Replace invalid chars with space or remove
-    cleaned = re.sub(r'[\/:*?"<>|]', "", str(segment))
-    return cleaned.strip()
+    cleaned = strip_links_and_domains(str(segment))
+    cleaned = persian_to_english(cleaned)
+    cleaned = re.sub(r'[\/:*?"<>|]', "", cleaned)
+    cleaned = re.sub(r'\s{2,}', " ", cleaned)
+    cleaned = cleaned.strip(" .-")
+    return cleaned or "Unknown"
 
 def build_organized_path(base_dir, pattern, metadata, extension):
     """
@@ -206,6 +232,7 @@ def scan_directory(path: str = Query(..., description="Absolute path of the dire
                         "file_path": os.path.abspath(full_path),
                         "file_name": file,
                         "file_size_mb": round(stats.st_size / (1024 * 1024), 2),
+                        "mtime": stats.st_mtime,
                         "format": ext[1:].upper(),
                         "tags": tags
                     })
@@ -267,11 +294,17 @@ def identify_track(req: IdentifyRequest):
     if not os.path.exists(file_path):
         raise HTTPException(status_code=400, detail="File does not exist")
 
-    existing_tags = read_tags(file_path)
+    existing_tags = read_tags(file_path) or {}
+    if req.metadata_hints:
+        for hint_key in ["title", "artist", "album", "album_artist", "year", "track_number", "disc_number", "genre"]:
+            hint_val = req.metadata_hints.get(hint_key)
+            if hint_val is not None and str(hint_val).strip():
+                existing_tags[hint_key] = str(hint_val).strip()
+
     file_name = os.path.basename(file_path)
     folder_name = os.path.basename(os.path.dirname(file_path))
 
-    pipeline = req.pipeline or ["acoustid", "musicbrainz", "itunes", "spotify", "lastfm", "discogs", "vgmdb", "theaudiodb", "coverartarchive", "gemini_referee", "lrclib", "genius"]
+    pipeline = req.pipeline if req.pipeline is not None else ["acoustid", "musicbrainz", "itunes", "spotify", "lastfm", "discogs", "vgmdb", "theaudiodb", "coverartarchive", "gemini_referee", "lrclib", "genius"]
     use_gemini_final = req.use_gemini_final
 
     sources_used = []
@@ -306,7 +339,7 @@ def identify_track(req: IdentifyRequest):
     found_via_fingerprint = False
     fingerprint_data = None
     
-    if "acoustid" in pipeline:
+    if "acoustid" in pipeline and not req.skip_acoustid:
         print(" [PIPELINE STEP: AcoustID & Waveform Fingerprinting]")
         f_data, err = generate_fingerprint(file_path)
         if f_data:
@@ -555,8 +588,7 @@ def identify_track(req: IdentifyRequest):
             if gen_meta:
                 sources_used.append("Genius")
                 harvested["genius"] = gen_meta
-                update_meta(proposed_metadata, field_sources, pipeline, "genius", "lyrics", f"Lyrics available at: {gen_meta.get('lyrics_url')}")
-                print(f"   ↳ Genius Lyrics Link Found!")
+                print("   ↳ Genius match found (skipping URL embedding to keep tags link-free).")
             else:
                 print(f"   ↳ Genius query result: {gen_err}")
 
@@ -610,11 +642,27 @@ def _safe_move_file(src_path: str, dst_path: str) -> None:
         shutil.move(src_abs, dst_abs)
 
 
+def _sanitize_metadata_for_write(metadata: Dict[str, Any]) -> Dict[str, Any]:
+    """Removes any links or domain names from metadata fields before writing tags or filenames."""
+    cleaned = dict(metadata or {})
+    for key in ["title", "artist", "album", "album_artist", "genre"]:
+        val = cleaned.get(key)
+        if val is not None and str(val).strip():
+            cleaned[key] = strip_links_and_domains(str(val))
+    for key in ["lyrics", "synced_lyrics"]:
+        val = cleaned.get(key)
+        if val is not None and str(val).strip():
+            cleaned[key] = strip_links_and_domains(str(val), preserve_newlines=True)
+    return cleaned
+
+
 def _apply_tags_to_file(req: TagWriteRequest) -> dict:
     """Downloads cover art, writes metadata tags, and optionally moves/renames the file."""
     file_path = req.file_path
     if not os.path.exists(file_path):
         raise HTTPException(status_code=400, detail="File does not exist")
+
+    cleaned_meta = _sanitize_metadata_for_write(req.metadata)
 
     cover_bytes = None
     cover_mime = None
@@ -625,35 +673,49 @@ def _apply_tags_to_file(req: TagWriteRequest) -> dict:
         cover_bytes, cover_mime = download_image_bytes(req.cover_url)
 
     # Step 2: Write metadata to original file
-    success = write_tags(file_path, req.metadata, cover_bytes, cover_mime)
+    success = write_tags(file_path, cleaned_meta, cover_bytes, cover_mime)
     if not success:
         raise HTTPException(status_code=500, detail="Failed to write tags to audio file")
 
-    # Step 3: Handle Optional File Organization (Moving / Renaming)
+    # Step 3: Handle Explicit Rename or Optional File Organization (Moving / Renaming)
     final_file_path = file_path
     move_error = None
-    if req.organize:
+    new_path = None
+
+    if req.new_file_name and req.new_file_name.strip():
+        out_dir = req.output_directory or os.path.dirname(file_path)
+        os.makedirs(out_dir, exist_ok=True)
+        ext = os.path.splitext(file_path)[1]
+        raw_name = req.new_file_name.strip()
+        if ext and raw_name.lower().endswith(ext.lower()):
+            raw_stem = raw_name[:-len(ext)]
+        else:
+            raw_stem = raw_name
+        clean_stem = clean_filename_segment(raw_stem)
+        if clean_stem and clean_stem != "Unknown":
+            new_path = os.path.abspath(os.path.join(out_dir, f"{clean_stem}{ext}"))
+    elif req.organize:
         out_dir = req.output_directory or os.path.dirname(file_path)
         os.makedirs(out_dir, exist_ok=True)
 
         ext = os.path.splitext(file_path)[1]
-        new_path = build_organized_path(out_dir, req.organize_pattern, req.metadata, ext)
+        new_path = build_organized_path(out_dir, req.organize_pattern, cleaned_meta, ext)
         os.makedirs(os.path.dirname(new_path), exist_ok=True)
 
-        if os.path.abspath(file_path) != os.path.abspath(new_path):
-            print(f"Moving file: {file_path} -> {new_path}")
-            try:
-                lrc_old = os.path.splitext(file_path)[0] + ".lrc"
-                lrc_new = os.path.splitext(new_path)[0] + ".lrc"
+    if new_path and os.path.abspath(file_path) != os.path.abspath(new_path):
+        print(f"Moving file: {file_path} -> {new_path}")
+        try:
+            lrc_old = os.path.splitext(file_path)[0] + ".lrc"
+            lrc_new = os.path.splitext(new_path)[0] + ".lrc"
 
-                _safe_move_file(file_path, new_path)
-                final_file_path = new_path
+            _safe_move_file(file_path, new_path)
+            final_file_path = new_path
 
-                if os.path.exists(lrc_old) and os.path.abspath(lrc_old) != os.path.abspath(lrc_new):
-                    _safe_move_file(lrc_old, lrc_new)
-            except Exception as e:
-                move_error = str(e)
-                print(f"Warning: Failed to move file: {move_error}")
+            if os.path.exists(lrc_old) and os.path.abspath(lrc_old) != os.path.abspath(lrc_new):
+                _safe_move_file(lrc_old, lrc_new)
+        except Exception as e:
+            move_error = str(e)
+            print(f"Warning: Failed to move file: {move_error}")
 
     result = {
         "success": True,
@@ -752,7 +814,10 @@ def gemini_extract_endpoint(req: GeminiRequest):
 
 
 def save_models_to_env(model_names: list[str]):
-    env_path = os.path.join(os.path.dirname(__file__), ".env")
+    if getattr(sys, "frozen", False):
+        env_path = os.path.join(os.path.dirname(os.path.abspath(sys.executable)), ".env")
+    else:
+        env_path = os.path.join(os.path.dirname(__file__), ".env")
     lines = []
     if os.path.exists(env_path):
         with open(env_path, "r", encoding="utf-8") as f:
@@ -773,6 +838,395 @@ def save_models_to_env(model_names: list[str]):
     with open(env_path, "w", encoding="utf-8") as f:
         f.writelines(new_lines)
 
+@app.get("/api/audio")
+def stream_audio(path: str = Query(..., description="Absolute path of the audio file to stream")):
+    """
+    Streams a local audio file for in-app playback with range request support.
+    """
+    abs_path = os.path.abspath(path)
+    if not os.path.isfile(abs_path):
+        raise HTTPException(status_code=404, detail="Audio file not found")
+
+    ext = os.path.splitext(abs_path)[1].lower()
+    mime_map = {
+        ".mp3": "audio/mpeg",
+        ".flac": "audio/flac",
+        ".m4a": "audio/mp4",
+        ".mp4": "audio/mp4",
+        ".wav": "audio/wav",
+        ".ogg": "audio/ogg",
+    }
+    if ext not in mime_map:
+        raise HTTPException(status_code=400, detail="Unsupported audio format")
+
+    return FileResponse(abs_path, media_type=mime_map[ext], filename=os.path.basename(abs_path))
+
+
+_AUDIO_EXTENSIONS = {".mp3", ".flac", ".m4a", ".mp4", ".wav", ".ogg"}
+
+
+@app.post("/api/delete-files")
+def delete_files_endpoint(req: DeleteFilesRequest):
+    """
+    Deletes specified local audio files (and matching .lrc sidecars) from disk.
+    Only allows supported audio file extensions.
+    """
+    deleted = []
+    failed = []
+
+    for raw_path in req.file_paths:
+        abs_path = os.path.abspath(raw_path)
+        ext = os.path.splitext(abs_path)[1].lower()
+        if ext not in _AUDIO_EXTENSIONS:
+            failed.append({"file_path": raw_path, "error": "Unsupported file type for deletion"})
+            continue
+        if not os.path.isfile(abs_path):
+            failed.append({"file_path": raw_path, "error": "File does not exist"})
+            continue
+
+        try:
+            os.remove(abs_path)
+            lrc_path = os.path.splitext(abs_path)[0] + ".lrc"
+            if os.path.isfile(lrc_path):
+                os.remove(lrc_path)
+            deleted.append(abs_path)
+        except Exception as e:
+            failed.append({"file_path": raw_path, "error": str(e)})
+
+    return {
+        "success": len(failed) == 0,
+        "deleted": deleted,
+        "failed": failed,
+    }
+
+
+def _file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _normalize_meta_text(text: str) -> str:
+    return re.sub(r'[^a-z0-9]+', ' ', str(text or '').lower()).strip()
+
+
+def _strip_copy_suffix(stem: str) -> tuple[str, bool]:
+    """Strips trailing copy markers like ' (1)', ' - Copy', ' copy' and reports if stripped."""
+    cleaned = re.sub(r'(?:\s*\(\d+\)|\s*-\s*copy|\s+copy(?:\s+\d+)?)$', '', stem, flags=re.IGNORECASE).strip()
+    return cleaned.lower(), cleaned.lower() != stem.lower()
+
+
+@app.post("/api/find-duplicates")
+def find_duplicates_endpoint(req: FindDuplicatesRequest):
+    """
+    Detects duplicate audio files by exact content hash, matching Artist+Title tags,
+    or duplicate filename patterns, and recommends which copy to keep.
+    """
+    items = []
+    seen_abs = set()
+    for raw_path in req.file_paths:
+        abs_path = os.path.abspath(raw_path)
+        if abs_path in seen_abs or not os.path.isfile(abs_path):
+            continue
+        ext = os.path.splitext(abs_path)[1].lower()
+        if ext not in _AUDIO_EXTENSIONS:
+            continue
+        seen_abs.add(abs_path)
+        try:
+            size_bytes = os.stat(abs_path).st_size
+            tags = read_tags(abs_path) or {}
+        except Exception:
+            continue
+
+        file_name = os.path.basename(abs_path)
+        stem = os.path.splitext(file_name)[0]
+        norm_stem, has_copy_suffix = _strip_copy_suffix(stem)
+        items.append({
+            "file_path": abs_path,
+            "file_name": file_name,
+            "format": ext[1:].upper(),
+            "file_size_bytes": size_bytes,
+            "file_size_mb": round(size_bytes / (1024 * 1024), 2),
+            "title": str(tags.get("title") or "").strip(),
+            "artist": str(tags.get("artist") or "").strip(),
+            "norm_stem": norm_stem,
+            "has_copy_suffix": has_copy_suffix,
+        })
+
+    grouped_paths = set()
+    groups = []
+
+    def _build_group(reason: str, label: str, members: list[dict]):
+        nonlocal groups
+        if len(members) < 2:
+            return
+        # Score members to pick recommended copy to keep
+        scored = []
+        for idx, m in enumerate(members):
+            is_lossless = 1 if m["format"] in {"FLAC", "WAV"} else 0
+            clean_name = 0 if m["has_copy_suffix"] else 1
+            has_tags = 1 if (m["title"] and m["artist"]) else 0
+            scored.append(((is_lossless, clean_name, has_tags, m["file_size_bytes"], -idx), m))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        keep_path = scored[0][1]["file_path"]
+
+        group_files = []
+        for m in members:
+            grouped_paths.add(m["file_path"])
+            group_files.append({
+                "file_path": m["file_path"],
+                "file_name": m["file_name"],
+                "format": m["format"],
+                "file_size_mb": m["file_size_mb"],
+                "title": m["title"],
+                "artist": m["artist"],
+                "recommended_keep": m["file_path"] == keep_path,
+            })
+
+        groups.append({
+            "id": f"dup-{len(groups) + 1}",
+            "reason": reason,
+            "label": label,
+            "keep_path": keep_path,
+            "files": group_files,
+        })
+
+    # Pass 1: Exact binary duplicates (same size + sha256)
+    by_size: dict[int, list[dict]] = {}
+    for item in items:
+        by_size.setdefault(item["file_size_bytes"], []).append(item)
+
+    by_hash: dict[tuple[int, str], list[dict]] = {}
+    for size_val, same_size in by_size.items():
+        if len(same_size) < 2:
+            continue
+        for item in same_size:
+            try:
+                digest = _file_sha256(item["file_path"])
+                by_hash.setdefault((size_val, digest), []).append(item)
+            except Exception:
+                continue
+
+    for _, members in by_hash.items():
+        if len(members) >= 2:
+            _build_group("Exact identical file", members[0]["file_name"], members)
+
+    # Pass 2: Same Artist & Title metadata tags
+    by_meta: dict[tuple[str, str], list[dict]] = {}
+    for item in items:
+        if item["file_path"] in grouped_paths:
+            continue
+        norm_artist = _normalize_meta_text(item["artist"])
+        norm_title = _normalize_meta_text(item["title"])
+        if norm_artist and norm_title:
+            by_meta.setdefault((norm_artist, norm_title), []).append(item)
+
+    for _, members in by_meta.items():
+        if len(members) >= 2:
+            label = f"{members[0]['artist']} - {members[0]['title']}"
+            _build_group("Same Artist & Title", label, members)
+
+    # Pass 3: Duplicate filename stems (e.g., Song.mp3 and Song (1).mp3)
+    by_stem: dict[str, list[dict]] = {}
+    for item in items:
+        if item["file_path"] in grouped_paths:
+            continue
+        if item["norm_stem"]:
+            by_stem.setdefault(item["norm_stem"], []).append(item)
+
+    for _, members in by_stem.items():
+        if len(members) >= 2:
+            _build_group("Duplicate filename", members[0]["file_name"], members)
+
+    duplicate_count = sum(len(g["files"]) - 1 for g in groups)
+    return {
+        "success": True,
+        "groups": groups,
+        "duplicate_count": duplicate_count,
+    }
+
+
+@app.get("/api/providers/status")
+def get_providers_status():
+    """
+    Returns live configuration and readiness status for every metadata API provider.
+    Never returns secret key values.
+    """
+    from backend.apis import (
+        is_valid_key,
+        GEMINI_API_KEY,
+        SPOTIFY_CLIENT_ID,
+        SPOTIFY_CLIENT_SECRET,
+        LASTFM_API_KEY,
+        DISCOGS_TOKEN,
+        ACOUSTID_CLIENT_KEY,
+    )
+    from backend.setup_binaries import get_fpcalc_path
+
+    fpcalc_ok = os.path.exists(get_fpcalc_path())
+    acoustid_custom = is_valid_key(ACOUSTID_CLIENT_KEY) and ACOUSTID_CLIENT_KEY.strip() != "8Wa5ZCcZ"
+    spotify_ok = is_valid_key(SPOTIFY_CLIENT_ID) and is_valid_key(SPOTIFY_CLIENT_SECRET)
+    lastfm_custom = is_valid_key(LASTFM_API_KEY)
+    discogs_ok = is_valid_key(DISCOGS_TOKEN)
+    genius_ok = is_valid_key(os.getenv("GENIUS_ACCESS_TOKEN", ""))
+    theaudiodb_key = os.getenv("THEAUDIODB_API_KEY", "2")
+    theaudiodb_custom = is_valid_key(theaudiodb_key) and theaudiodb_key.strip() != "2"
+    gemini_ok = is_valid_key(GEMINI_API_KEY)
+
+    providers = [
+        {
+            "id": "acoustid",
+            "name": "AcoustID & Fingerprinting",
+            "category": "Identification",
+            "auth_type": "public_key",
+            "status": "missing_binary" if not fpcalc_ok else ("ready" if acoustid_custom else "public_fallback"),
+            "configured": fpcalc_ok,
+            "env_vars": ["ACOUSTID_CLIENT_KEY"],
+            "provides": ["Audio Fingerprint", "MBID"],
+            "note": "fpcalc binary missing" if not fpcalc_ok else ("Custom API key active" if acoustid_custom else "Using built-in public key"),
+        },
+        {
+            "id": "musicbrainz",
+            "name": "MusicBrainz",
+            "category": "Identification",
+            "auth_type": "free",
+            "status": "ready",
+            "configured": True,
+            "env_vars": [],
+            "provides": ["Title", "Artist", "Album", "Year", "Track #"],
+            "note": "Open API — no key required",
+        },
+        {
+            "id": "itunes",
+            "name": "iTunes Search API",
+            "category": "Identification",
+            "auth_type": "free",
+            "status": "ready",
+            "configured": True,
+            "env_vars": [],
+            "provides": ["Album", "Genre", "1000x1000 Art", "Track/Disc"],
+            "note": "Open API — no key required",
+        },
+        {
+            "id": "spotify",
+            "name": "Spotify Web API",
+            "category": "Enrichment",
+            "auth_type": "key_required",
+            "status": "ready" if spotify_ok else "missing_key",
+            "configured": spotify_ok,
+            "env_vars": ["SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET"],
+            "provides": ["BPM", "Key", "Studio Album", "Cover Art"],
+            "note": "Client credentials configured" if spotify_ok else "Set SPOTIFY_CLIENT_ID & SPOTIFY_CLIENT_SECRET in .env",
+        },
+        {
+            "id": "vgmdb",
+            "name": "VGMdb Soundtrack API",
+            "category": "Identification",
+            "auth_type": "free",
+            "status": "ready",
+            "configured": True,
+            "env_vars": [],
+            "provides": ["OST Album", "Year", "Soundtrack"],
+            "note": "Open API — no key required",
+        },
+        {
+            "id": "theaudiodb",
+            "name": "TheAudioDB",
+            "category": "Enrichment",
+            "auth_type": "public_key",
+            "status": "ready" if theaudiodb_custom else "public_fallback",
+            "configured": True,
+            "env_vars": ["THEAUDIODB_API_KEY"],
+            "provides": ["Genre", "Album Art", "Year"],
+            "note": "Custom API key active" if theaudiodb_custom else "Using built-in public key (2)",
+        },
+        {
+            "id": "lastfm",
+            "name": "Last.fm Community Tags",
+            "category": "Enrichment",
+            "auth_type": "public_key",
+            "status": "ready" if lastfm_custom else "public_fallback",
+            "configured": True,
+            "env_vars": ["LASTFM_API_KEY"],
+            "provides": ["Genre Tags"],
+            "note": "Custom API key active" if lastfm_custom else "Using built-in public key",
+        },
+        {
+            "id": "discogs",
+            "name": "Discogs Master Release",
+            "category": "Enrichment",
+            "auth_type": "key_required",
+            "status": "ready" if discogs_ok else "missing_key",
+            "configured": discogs_ok,
+            "env_vars": ["DISCOGS_TOKEN"],
+            "provides": ["Master Year", "Genre", "Cover Art"],
+            "note": "Personal access token configured" if discogs_ok else "Set DISCOGS_TOKEN in .env",
+        },
+        {
+            "id": "coverartarchive",
+            "name": "Cover Art Archive",
+            "category": "Enrichment",
+            "auth_type": "free",
+            "status": "ready",
+            "configured": True,
+            "env_vars": [],
+            "provides": ["High-Res Cover Art"],
+            "note": "Open API — no key required",
+        },
+        {
+            "id": "gemini_referee",
+            "name": "Gemini AI Referee",
+            "category": "AI Arbitration",
+            "auth_type": "key_required",
+            "status": "ready" if gemini_ok else "missing_key",
+            "configured": gemini_ok,
+            "env_vars": ["GEMINI_API_KEY"],
+            "provides": ["Compilation Cleanup", "Studio Album Fix", "Genre"],
+            "note": "Gemini API key configured" if gemini_ok else "Set GEMINI_API_KEY in .env",
+        },
+        {
+            "id": "lrclib",
+            "name": "LRCLIB Lyrics",
+            "category": "Lyrics",
+            "auth_type": "free",
+            "status": "ready",
+            "configured": True,
+            "env_vars": [],
+            "provides": ["Synced LRC", "Plain Lyrics"],
+            "note": "Open API — no key required",
+        },
+        {
+            "id": "genius",
+            "name": "Genius Lyrics",
+            "category": "Lyrics",
+            "auth_type": "key_required",
+            "status": "ready" if genius_ok else "missing_key",
+            "configured": genius_ok,
+            "env_vars": ["GENIUS_ACCESS_TOKEN"],
+            "provides": ["Lyrics Link Fallback"],
+            "note": "Access token configured" if genius_ok else "Set GENIUS_ACCESS_TOKEN in .env",
+        },
+        {
+            "id": "gemini_final_aggregator",
+            "name": "Gemini Final Aggregator",
+            "category": "AI Arbitration",
+            "auth_type": "key_required",
+            "status": "ready" if gemini_ok else "missing_key",
+            "configured": gemini_ok,
+            "env_vars": ["GEMINI_API_KEY"],
+            "provides": ["Final Consensus", "Conflict Resolution"],
+            "note": "Gemini API key configured" if gemini_ok else "Set GEMINI_API_KEY in .env",
+        },
+    ]
+
+    return {"success": True, "providers": providers}
+
+
 @app.get("/api/gemini/config")
 def get_gemini_config():
     return {"fallback_models": GEMINI_MODELS_FALLBACK_LIST}
@@ -789,6 +1243,36 @@ def set_gemini_config(req: GeminiConfigRequest):
     return {"success": True, "fallback_models": GEMINI_MODELS_FALLBACK_LIST}
 
 
+@app.post("/api/gemini/reset-defaults")
+def reset_gemini_defaults():
+    """Resets fallback Gemini models to current default API models (3.8, 3.5, flash-lite)."""
+    from backend.apis import GEMINI_API_KEY
+    import google.generativeai as genai
+
+    global GEMINI_MODELS_FALLBACK_LIST
+    target_models = list(DEFAULT_GEMINI_MODELS)
+
+    if GEMINI_API_KEY:
+        try:
+            available = {
+                m.name
+                for m in genai.list_models()
+                if "generateContent" in m.supported_generation_methods
+            }
+            filtered = [m for m in target_models if m in available]
+            if filtered:
+                target_models = filtered
+        except Exception as e:
+            print(f"Could not filter default models against live API: {e}")
+
+    GEMINI_MODELS_FALLBACK_LIST = target_models
+    try:
+        save_models_to_env(GEMINI_MODELS_FALLBACK_LIST)
+    except Exception as e:
+        print(f"Failed to persist GEMINI_FALLBACK_MODELS to .env: {e}")
+    return {"success": True, "fallback_models": GEMINI_MODELS_FALLBACK_LIST}
+
+
 @app.get("/api/gemini/models")
 def list_gemini_models():
     from backend.apis import GEMINI_API_KEY
@@ -796,23 +1280,35 @@ def list_gemini_models():
     
     fallback_models = [
         {
-            "name": "models/gemini-2.5-flash",
-            "display_name": "Gemini 2.5 Flash",
-            "description": "Next-gen fast, highly accurate model for music metadata analysis.",
+            "name": "models/gemini-3.8-flash",
+            "display_name": "Gemini 3.8 Flash",
+            "description": "Fast, high-accuracy latest 3.8 Flash model for music metadata analysis.",
             "supported": True
         },
         {
-            "name": "models/gemini-1.5-flash",
-            "display_name": "Gemini 1.5 Flash",
-            "description": "Fast, lightweight model for general tasks and quick filename metadata extraction.",
+            "name": "models/gemini-3.5-flash",
+            "display_name": "Gemini 3.5 Flash",
+            "description": "Fast general-purpose Gemini 3.5 Flash model for metadata consensus.",
             "supported": True
         },
         {
-            "name": "models/gemini-1.5-pro",
-            "display_name": "Gemini 1.5 Pro",
-            "description": "Highly capable model for complex reasoning and advanced tag extraction.",
+            "name": "models/gemini-3.5-flash-lite",
+            "display_name": "Gemini 3.5 Flash Lite",
+            "description": "Lightweight, low-latency Gemini 3.5 Flash-Lite model.",
             "supported": True
-        }
+        },
+        {
+            "name": "models/gemini-flash-latest",
+            "display_name": "Gemini Flash Latest",
+            "description": "Latest general Gemini Flash alias.",
+            "supported": True
+        },
+        {
+            "name": "models/gemini-flash-lite-latest",
+            "display_name": "Gemini Flash-Lite Latest",
+            "description": "Latest lightweight Gemini Flash-Lite alias.",
+            "supported": True
+        },
     ]
     
     if not GEMINI_API_KEY:
@@ -832,14 +1328,27 @@ def list_gemini_models():
         if not api_models:
             return {"success": True, "models": fallback_models, "api_key_status": "configured"}
 
-        # Deduplicate models by name
+        # Deduplicate models by name and prioritize recommended 3.8 / 3.5 / flash-lite models at top
         dedup_models = []
         seen_names = set()
         for m in api_models:
             if m["name"] not in seen_names:
                 seen_names.add(m["name"])
                 dedup_models.append(m)
-            
+
+        def _model_sort_key(model_entry: dict):
+            name = model_entry["name"]
+            if name in DEFAULT_GEMINI_MODELS:
+                return (0, DEFAULT_GEMINI_MODELS.index(name), name)
+            is_specialized = any(tok in name for tok in ("tts", "image", "banana", "lyria", "robotics", "computer-use", "deep-research", "antigravity", "transcribe"))
+            is_flash_or_lite = ("flash" in name or "lite" in name)
+            if not is_specialized and is_flash_or_lite:
+                return (1, 0, name)
+            if not is_specialized:
+                return (2, 0, name)
+            return (3, 0, name)
+
+        dedup_models.sort(key=_model_sort_key)
         return {"success": True, "models": dedup_models, "api_key_status": "configured"}
     except Exception as e:
         print(f"Failed to fetch models from API: {str(e)}")
