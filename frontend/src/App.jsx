@@ -3453,6 +3453,7 @@ export default function App() {
               formatTime={formatTime}
               parseLrcText={parseLrcText}
               onSearchArtistOnline={searchArtistOnline}
+              onStopPlayback={stopAudioPlayer}
             />
           )}
 

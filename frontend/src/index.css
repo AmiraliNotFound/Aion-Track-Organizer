@@ -1639,6 +1639,11 @@ textarea:focus-visible,
   color: #f43f5e;
 }
 
+.mp-delete-btn:hover {
+  color: var(--color-error) !important;
+  border-color: var(--color-error-border) !important;
+}
+
 .mp-playlist-popover {
   position: absolute;
   right: 0;

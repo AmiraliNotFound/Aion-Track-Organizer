@@ -55,6 +55,7 @@ export default function MusicPlayerView({
   formatTime,
   parseLrcText,
   onSearchArtistOnline,
+  onStopPlayback,
 }) {
   // Multi-directory sources
   const [sourceDirs, setSourceDirs] = useState(() => {
@@ -601,6 +602,42 @@ export default function MusicPlayerView({
     }
   };
 
+  const handleDeleteTrackFromDisk = async (track) => {
+    if (!track?.file_path) return;
+    const label = track.tags?.title || track.file_name;
+    if (!window.confirm(`Permanently delete "${label}" (${track.file_name}) from disk? This cannot be undone.`)) {
+      return;
+    }
+    try {
+      if (playingFile?.file_path === track.file_path && onStopPlayback) {
+        onStopPlayback();
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const res = await fetch(`${apiBase}/delete-files`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_paths: [track.file_path] }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.deleted_count > 0) {
+        setTracks((prev) => prev.filter((t) => t.file_path !== track.file_path));
+        setFavorites((prev) => prev.filter((p) => p !== track.file_path));
+        const updatedPlaylists = playlists.map((pl) => ({
+          ...pl,
+          tracks: pl.tracks.filter((p) => p !== track.file_path),
+        }));
+        if (updatedPlaylists.some((pl, i) => pl.tracks.length !== playlists[i].tracks.length)) {
+          persistPlaylists(updatedPlaylists);
+        }
+        showStatus(`Deleted "${label}" from disk`, 'success');
+      } else {
+        showStatus(data.detail || 'Could not delete file from disk', 'error');
+      }
+    } catch {
+      showStatus('Failed to delete file from disk', 'error');
+    }
+  };
+
   const handlePlayAll = (shuffleStart = false) => {
     if (visibleTracks.length === 0) return;
     if (shuffleStart && !playerShuffle) {
@@ -1087,6 +1124,14 @@ export default function MusicPlayerView({
                         </div>
                       )}
                     </div>
+                    <button
+                      type="button"
+                      className="mp-icon-btn mp-delete-btn"
+                      onClick={() => handleDeleteTrackFromDisk(track)}
+                      title={`Permanently delete "${track.file_name}" from disk`}
+                    >
+                      <Trash2 size={13} />
+                    </button>
                   </div>
                 </div>
               );
@@ -1140,6 +1185,14 @@ export default function MusicPlayerView({
                     title="Cycle Repeat Mode (Off / All / One)"
                   >
                     <Repeat size={11} /> {playerRepeat === 'off' ? 'Repeat Off' : playerRepeat === 'all' ? 'Repeat All' : 'Repeat 1'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-xs mp-delete-btn"
+                    onClick={() => handleDeleteTrackFromDisk(nowPlayingTrack)}
+                    title={`Permanently delete "${nowPlayingTrack.file_name}" from disk`}
+                  >
+                    <Trash2 size={11} /> Delete
                   </button>
                 </div>
               </div>
