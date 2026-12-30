@@ -3085,11 +3085,29 @@ input[type="checkbox"]:disabled {
 }
 
 /* Organizer compact icon-only Modified check, plain LRC & Auto-Match icon button */
+.org-mod-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  min-width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
 .org-mod-check {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: var(--color-success);
+  flex-shrink: 0;
+}
+
+.org-unsaved-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-warning);
   flex-shrink: 0;
 }
 

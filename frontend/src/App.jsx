@@ -2932,19 +2932,21 @@ export default function App() {
                     <span>{file.file_size_mb} MB</span>
                     
                     <div className="flex items-center gap-1.5" style={{ flexWrap: 'nowrap', overflow: 'hidden' }}>
-                      {isUnsaved ? (
-                        <span className="badge badge-unsaved flex items-center gap-1" title="Track has unsaved changes in the editor">
-                          <AlertTriangle size={10} /> Unsaved
-                        </span>
-                      ) : modInfo ? (
-                        <span
-                          className="org-mod-check"
-                          title={`Modified on ${new Date(modInfo.modifiedAt).toLocaleString()}`}
-                          aria-label="Modified"
-                        >
-                          <CheckCircle2 size={14} />
-                        </span>
-                      ) : null}
+                      <span className="org-mod-slot">
+                        {isUnsaved ? (
+                          <span className="org-unsaved-icon" title="Track has unsaved changes in the editor" aria-label="Unsaved">
+                            <AlertTriangle size={13} />
+                          </span>
+                        ) : modInfo ? (
+                          <span
+                            className="org-mod-check"
+                            title={`Modified on ${new Date(modInfo.modifiedAt).toLocaleString()}`}
+                            aria-label="Modified"
+                          >
+                            <CheckCircle2 size={14} />
+                          </span>
+                        ) : null}
+                      </span>
 
                       {file.tags.synced_lyrics ? (
                         <span className="badge badge-lyrics" title="Synced LRC lyrics embedded">LRC</span>
