@@ -230,47 +230,106 @@ export default function MusicPlayerView({
     persistPlaylists(next);
   };
 
-  // Build rich full-screen Artists directory (avatar, song count, album count, genres)
-  const artistsDirectory = useMemo(() => {
-    const map = new Map();
-    for (const t of tracks) {
-      const name = t.tags?.artist || 'Unknown Artist';
-      let entry = map.get(name);
-      if (!entry) {
-        entry = {
-          name,
-          songCount: 0,
-          albums: new Set(),
-          genres: new Set(),
-          coverTrackPath: null,
+  const GROUPED_CATEGORIES = ['folder', 'artist', 'album', 'genre', 'year', 'playlist'];
+  const isDirectoryFullScreen = GROUPED_CATEGORIES.includes(activeCategory) && !selectedGroup;
+
+  // Unified full-screen directory items for Artists, Albums, Genres, Folders, Years & Playlists
+  const directoryItems = useMemo(() => {
+    if (!GROUPED_CATEGORIES.includes(activeCategory)) return [];
+
+    let arr = [];
+    if (activeCategory === 'playlist') {
+      const trackMap = new Map(tracks.map((t) => [t.file_path, t]));
+      arr = playlists.map((pl) => {
+        let coverTrackPath = null;
+        for (const p of pl.tracks) {
+          const tr = trackMap.get(p);
+          if (tr?.tags?.has_cover) {
+            coverTrackPath = tr.file_path;
+            break;
+          }
+        }
+        return {
+          key: pl.id,
+          name: pl.name,
+          songCount: pl.tracks.length,
+          subtitle: `${pl.tracks.length} song${pl.tracks.length === 1 ? '' : 's'}`,
+          coverTrackPath,
+          isPlaylist: true,
         };
-        map.set(name, entry);
+      });
+    } else {
+      const map = new Map();
+      for (const t of tracks) {
+        let key = '';
+        if (activeCategory === 'artist') key = t.tags?.artist || 'Unknown Artist';
+        else if (activeCategory === 'album') key = t.tags?.album || 'Unknown Album';
+        else if (activeCategory === 'genre') key = t.tags?.genre || 'Unknown Genre';
+        else if (activeCategory === 'folder') key = t.folder_label || t.folder_path;
+        else if (activeCategory === 'year') key = t.tags?.year || 'Unknown Year';
+
+        let entry = map.get(key);
+        if (!entry) {
+          entry = {
+            key,
+            name: key,
+            songCount: 0,
+            albums: new Set(),
+            artists: new Set(),
+            genres: new Set(),
+            year: t.tags?.year || '',
+            coverTrackPath: null,
+          };
+          map.set(key, entry);
+        }
+        entry.songCount += 1;
+        if (t.tags?.album && t.tags.album !== 'Unknown Album') entry.albums.add(t.tags.album);
+        if (t.tags?.artist && t.tags.artist !== 'Unknown Artist') entry.artists.add(t.tags.artist);
+        if (t.tags?.genre && t.tags.genre !== 'Unknown Genre') entry.genres.add(t.tags.genre);
+        if (!entry.year && t.tags?.year) entry.year = t.tags.year;
+        if (!entry.coverTrackPath && t.tags?.has_cover) entry.coverTrackPath = t.file_path;
       }
-      entry.songCount += 1;
-      if (t.tags?.album && t.tags.album !== 'Unknown Album') entry.albums.add(t.tags.album);
-      if (t.tags?.genre && t.tags.genre !== 'Unknown Genre') entry.genres.add(t.tags.genre);
-      if (!entry.coverTrackPath && t.tags?.has_cover) entry.coverTrackPath = t.file_path;
+
+      arr = Array.from(map.values()).map((e) => {
+        let subtitle = `${e.songCount} song${e.songCount === 1 ? '' : 's'}`;
+        if (activeCategory === 'artist' && e.albums.size > 0) {
+          subtitle += ` · ${e.albums.size} album${e.albums.size === 1 ? '' : 's'}`;
+        } else if (activeCategory === 'album') {
+          const firstArtist = Array.from(e.artists)[0] || '';
+          subtitle = [firstArtist, e.year, subtitle].filter(Boolean).join(' · ');
+        } else if (activeCategory === 'genre' && e.artists.size > 0) {
+          subtitle += ` · ${e.artists.size} artist${e.artists.size === 1 ? '' : 's'}`;
+        } else if (activeCategory === 'folder' && e.artists.size > 0) {
+          subtitle += ` · ${e.artists.size} artist${e.artists.size === 1 ? '' : 's'}`;
+        }
+        return {
+          key: e.key,
+          name: e.name,
+          songCount: e.songCount,
+          albumCount: e.albums.size,
+          genres: Array.from(e.genres),
+          subtitle,
+          coverTrackPath: e.coverTrackPath,
+        };
+      });
     }
-    let arr = Array.from(map.values()).map((e) => ({
-      name: e.name,
-      songCount: e.songCount,
-      albumCount: e.albums.size,
-      genres: Array.from(e.genres),
-      coverTrackPath: e.coverTrackPath,
-    }));
+
     const q = searchQuery.trim().toLowerCase();
-    if (activeCategory === 'artist' && !selectedGroup && q) {
-      arr = arr.filter((a) => a.name.toLowerCase().includes(q));
+    if (isDirectoryFullScreen && q) {
+      arr = arr.filter((item) => item.name.toLowerCase().includes(q) || (item.subtitle || '').toLowerCase().includes(q));
     }
+
     if (artistSortBy === 'songs') {
       arr.sort((a, b) => b.songCount - a.songCount || a.name.localeCompare(b.name));
-    } else if (artistSortBy === 'albums') {
-      arr.sort((a, b) => b.albumCount - a.albumCount || a.name.localeCompare(b.name));
+    } else if (artistSortBy === 'albums' && activeCategory === 'artist') {
+      arr.sort((a, b) => (b.albumCount || 0) - (a.albumCount || 0) || a.name.localeCompare(b.name));
+    } else if (activeCategory === 'year') {
+      arr.sort((a, b) => b.name.localeCompare(a.name));
     } else {
       arr.sort((a, b) => a.name.localeCompare(b.name));
     }
     return arr;
-  }, [tracks, activeCategory, selectedGroup, searchQuery, artistSortBy]);
+  }, [tracks, activeCategory, playlists, searchQuery, isDirectoryFullScreen, artistSortBy]);
 
   // Albums for the currently opened Artist Page
   const selectedArtistAlbums = useMemo(() => {
@@ -299,51 +358,11 @@ export default function MusicPlayerView({
     setSearchQuery('');
   };
 
-  // Build category groups (Albums, Genres, Folders, Years, Playlists)
-  const categoryGroups = useMemo(() => {
-    if (activeCategory === 'artist') return [];
-    if (activeCategory === 'playlist') {
-      return playlists.map((pl) => ({
-        key: pl.id,
-        label: pl.name,
-        count: pl.tracks.length,
-        isPlaylist: true,
-      }));
-    }
-    if (!['folder', 'album', 'genre', 'year'].includes(activeCategory)) {
-      return [];
-    }
-    const counts = new Map();
-    for (const t of tracks) {
-      let key = '';
-      if (activeCategory === 'folder') key = t.folder_label || t.folder_path;
-      else if (activeCategory === 'album') key = t.tags?.album || 'Unknown Album';
-      else if (activeCategory === 'genre') key = t.tags?.genre || 'Unknown Genre';
-      else if (activeCategory === 'year') key = t.tags?.year || 'Unknown Year';
-      counts.set(key, (counts.get(key) || 0) + 1);
-    }
-    const arr = Array.from(counts.entries()).map(([key, count]) => ({
-      key,
-      label: key,
-      count,
-    }));
-    if (activeCategory === 'year') {
-      arr.sort((a, b) => b.label.localeCompare(a.label));
-    } else {
-      arr.sort((a, b) => a.label.localeCompare(b.label));
-    }
-    return arr;
-  }, [tracks, activeCategory, playlists]);
-
   const handleSelectCategory = (catId) => {
     setActiveCategory(catId);
     setAlbumOriginArtist('');
     setSearchQuery('');
-    if (catId === 'playlist' && playlists.length > 0) {
-      setSelectedGroup(playlists[0].id);
-    } else {
-      setSelectedGroup('');
-    }
+    setSelectedGroup('');
   };
 
   // Filtered & sorted tracks
@@ -596,14 +615,15 @@ export default function MusicPlayerView({
       ? `${apiBase}/cover?path=${encodeURIComponent(track.file_path)}`
       : null;
 
-  const isArtistsDirectoryFullScreen = activeCategory === 'artist' && !selectedGroup;
-  const selectedArtistInfo = useMemo(
-    () => (activeCategory === 'artist' && selectedGroup ? artistsDirectory.find((a) => a.name === selectedGroup) : null),
-    [activeCategory, selectedGroup, artistsDirectory]
+  const activeCategoryMeta = CATEGORIES.find((c) => c.id === activeCategory) || CATEGORIES[0];
+  const ActiveCategoryIcon = activeCategoryMeta.icon;
+  const selectedGroupInfo = useMemo(
+    () => (selectedGroup ? directoryItems.find((item) => item.key === selectedGroup) : null),
+    [selectedGroup, directoryItems]
   );
 
   return (
-    <div className={`music-player-workspace ${isArtistsDirectoryFullScreen ? 'artists-fullscreen' : ''}`}>
+    <div className={`music-player-workspace ${isDirectoryFullScreen ? 'artists-fullscreen' : ''}`}>
       {/* LEFT SIDEBAR: Source Folders + Categories + Playlists */}
       <aside className="mp-sidebar">
         <div className="mp-section">
@@ -702,20 +722,21 @@ export default function MusicPlayerView({
         </div>
       </aside>
 
-      {/* CENTER: Full-Screen Artists Directory OR Artist Page OR Standard Track List */}
+      {/* CENTER: Full-Screen Category Directory Grid OR Detail Page OR Standard Track List */}
       <div className="mp-center">
-        {isArtistsDirectoryFullScreen ? (
+        {isDirectoryFullScreen ? (
           <>
             <div className="mp-toolbar">
-              <span className="text-sm font-semibold text-primary">
-                Artists <span className="mp-count-pill">{artistsDirectory.length}</span>
+              <span className="text-sm font-semibold text-primary flex items-center gap-2">
+                <ActiveCategoryIcon size={15} />
+                {activeCategoryMeta.label} <span className="mp-count-pill">{directoryItems.length}</span>
               </span>
               <div className="mp-search-wrap">
                 <Search size={14} className="text-muted" />
                 <input
                   type="text"
                   className="mp-search-input"
-                  placeholder="Search artists..."
+                  placeholder={`Search ${activeCategoryMeta.label.toLowerCase()}...`}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                 />
@@ -731,9 +752,9 @@ export default function MusicPlayerView({
                 value={artistSortBy}
                 onChange={(e) => setArtistSortBy(e.target.value)}
               >
-                <option value="name">Sort: Name (A–Z)</option>
+                <option value="name">{activeCategory === 'year' ? 'Sort: Newest First' : 'Sort: Name (A–Z)'}</option>
                 <option value="songs">Sort: Most Songs</option>
-                <option value="albums">Sort: Most Albums</option>
+                {activeCategory === 'artist' && <option value="albums">Sort: Most Albums</option>}
               </select>
             </div>
 
@@ -743,78 +764,119 @@ export default function MusicPlayerView({
                   <RefreshCw size={26} className="animate-spin mx-auto mb-2" />
                   <p className="text-xs">Scanning your music folders...</p>
                 </div>
-              ) : artistsDirectory.length === 0 ? (
+              ) : directoryItems.length === 0 ? (
                 <div className="text-center p-4 text-muted" style={{ gridColumn: '1 / -1' }}>
-                  <User size={34} className="mx-auto mb-2 opacity-60" />
-                  <p className="text-xs">No artists found.</p>
+                  <ActiveCategoryIcon size={34} className="mx-auto mb-2 opacity-60" />
+                  <p className="text-xs">
+                    {activeCategory === 'playlist'
+                      ? 'No playlists yet. Create one in the left sidebar.'
+                      : `No ${activeCategoryMeta.label.toLowerCase()} found.`}
+                  </p>
                 </div>
               ) : (
-                artistsDirectory.map((artist) => (
-                  <button
-                    key={artist.name}
-                    type="button"
+                directoryItems.map((item) => (
+                  <div
+                    key={item.key}
+                    role="button"
+                    tabIndex={0}
                     className="mp-artist-card"
                     onClick={() => {
-                      setSelectedGroup(artist.name);
+                      setSelectedGroup(item.key);
                       setSearchQuery('');
                     }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedGroup(item.key);
+                        setSearchQuery('');
+                      }
+                    }}
                   >
-                    <div className="mp-artist-avatar">
-                      {artist.coverTrackPath ? (
+                    {item.isPlaylist && (
+                      <button
+                        type="button"
+                        className="mp-card-delete-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeletePlaylist(item.key);
+                        }}
+                        title="Delete playlist"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                    <div className={activeCategory === 'artist' ? 'mp-artist-avatar' : 'mp-dir-card-cover'}>
+                      {item.coverTrackPath ? (
                         <img
-                          src={`${apiBase}/cover?path=${encodeURIComponent(artist.coverTrackPath)}`}
+                          src={`${apiBase}/cover?path=${encodeURIComponent(item.coverTrackPath)}`}
                           alt=""
                           loading="lazy"
                         />
                       ) : (
-                        <User size={32} className="text-muted" />
+                        <ActiveCategoryIcon size={32} className="text-muted" />
                       )}
                     </div>
-                    <div className="mp-artist-card-name" title={artist.name}>
-                      {artist.name}
+                    <div className="mp-artist-card-name" title={item.name}>
+                      {item.name}
                     </div>
-                    <div className="mp-artist-card-meta">
-                      {artist.songCount} song{artist.songCount === 1 ? '' : 's'}
-                      {artist.albumCount > 0 ? ` · ${artist.albumCount} album${artist.albumCount === 1 ? '' : 's'}` : ''}
+                    <div className="mp-artist-card-meta truncate" style={{ width: '100%' }} title={item.subtitle}>
+                      {item.subtitle}
                     </div>
-                  </button>
+                  </div>
                 ))
               )}
             </div>
           </>
         ) : (
           <>
-            {/* Artist Detail Page Header */}
-            {activeCategory === 'artist' && selectedGroup && (
+            {/* Unified Detail Page Header for Artist / Album / Genre / Folder / Year / Playlist */}
+            {GROUPED_CATEGORIES.includes(activeCategory) && selectedGroup && (
               <>
                 <div className="mp-artist-page-header">
                   <button
                     type="button"
                     className="btn-xs"
                     onClick={() => {
-                      setSelectedGroup('');
-                      setSearchQuery('');
+                      if (activeCategory === 'album' && albumOriginArtist) {
+                        setActiveCategory('artist');
+                        setSelectedGroup(albumOriginArtist);
+                        setAlbumOriginArtist('');
+                        setSearchQuery('');
+                      } else {
+                        setSelectedGroup('');
+                        setSearchQuery('');
+                      }
                     }}
-                    title="Back to all artists"
+                    title={activeCategory === 'album' && albumOriginArtist ? `Back to ${albumOriginArtist}` : `Back to ${activeCategoryMeta.label}`}
                   >
-                    <ArrowLeft size={13} /> Artists
+                    <ArrowLeft size={13} />{' '}
+                    {activeCategory === 'album' && albumOriginArtist ? albumOriginArtist : activeCategoryMeta.label}
                   </button>
-                  <div className="mp-artist-page-avatar">
-                    {selectedArtistInfo?.coverTrackPath ? (
+                  <div className={activeCategory === 'artist' ? 'mp-artist-page-avatar' : 'mp-dir-page-cover'}>
+                    {selectedGroupInfo?.coverTrackPath ? (
                       <img
-                        src={`${apiBase}/cover?path=${encodeURIComponent(selectedArtistInfo.coverTrackPath)}`}
+                        src={`${apiBase}/cover?path=${encodeURIComponent(selectedGroupInfo.coverTrackPath)}`}
                         alt=""
                       />
                     ) : (
-                      <User size={28} className="text-muted" />
+                      <ActiveCategoryIcon size={28} className="text-muted" />
                     )}
                   </div>
                   <div className="min-w-0 flex-1">
-                    <div className="text-base font-bold text-primary truncate">{selectedGroup}</div>
+                    <div className="text-base font-bold text-primary truncate">
+                      {selectedGroupInfo?.name || selectedGroup}
+                    </div>
                     <div className="text-xs text-muted truncate">
                       {visibleTracks.length} song{visibleTracks.length === 1 ? '' : 's'}
-                      {selectedArtistAlbums.length > 0 ? ` · ${selectedArtistAlbums.length} album${selectedArtistAlbums.length === 1 ? '' : 's'}` : ''}
-                      {selectedArtistInfo?.genres?.length > 0 ? ` · ${selectedArtistInfo.genres.slice(0, 3).join(', ')}` : ''}
+                      {activeCategory === 'artist' && selectedArtistAlbums.length > 0
+                        ? ` · ${selectedArtistAlbums.length} album${selectedArtistAlbums.length === 1 ? '' : 's'}`
+                        : ''}
+                      {selectedGroupInfo?.genres?.length > 0 && activeCategory === 'artist'
+                        ? ` · ${selectedGroupInfo.genres.slice(0, 3).join(', ')}`
+                        : ''}
+                      {activeCategory !== 'artist' && selectedGroupInfo?.subtitle
+                        ? ` · ${selectedGroupInfo.subtitle}`
+                        : ''}
                     </div>
                   </div>
                   <div className="flex gap-2 flex-shrink-0 flex-wrap">
@@ -824,7 +886,7 @@ export default function MusicPlayerView({
                     <button type="button" className="btn-secondary text-xs" style={{ padding: '0.38rem 0.65rem' }} onClick={() => handlePlayAll(true)} disabled={visibleTracks.length === 0}>
                       <Shuffle size={12} /> Shuffle
                     </button>
-                    {onSearchArtistOnline && selectedGroup !== 'Unknown Artist' && (
+                    {activeCategory === 'artist' && onSearchArtistOnline && selectedGroup !== 'Unknown Artist' && (
                       <button
                         type="button"
                         className="btn-secondary text-xs"
@@ -838,7 +900,7 @@ export default function MusicPlayerView({
                   </div>
                 </div>
 
-                {selectedArtistAlbums.length > 0 && (
+                {activeCategory === 'artist' && selectedArtistAlbums.length > 0 && (
                   <div className="mp-artist-albums-shelf">
                     {selectedArtistAlbums.map((alb) => (
                       <button
@@ -868,32 +930,13 @@ export default function MusicPlayerView({
               </>
             )}
 
-            {/* Back to Artist breadcrumb when jumping from an Artist page into an Album */}
-            {activeCategory === 'album' && albumOriginArtist && (
-              <div className="flex items-center gap-2 mb-2">
-                <button
-                  type="button"
-                  className="btn-xs"
-                  onClick={() => {
-                    setActiveCategory('artist');
-                    setSelectedGroup(albumOriginArtist);
-                    setAlbumOriginArtist('');
-                    setSearchQuery('');
-                  }}
-                >
-                  <ArrowLeft size={12} /> Back to {albumOriginArtist}
-                </button>
-                {selectedGroup && <span className="text-xs font-semibold text-primary truncate">Album: {selectedGroup}</span>}
-              </div>
-            )}
-
             <div className="mp-toolbar">
               <div className="mp-search-wrap">
                 <Search size={14} className="text-muted" />
                 <input
                   type="text"
                   className="mp-search-input"
-                  placeholder={activeCategory === 'artist' && selectedGroup ? `Filter songs by ${selectedGroup}...` : 'Filter songs, artists, albums, genres, folders...'}
+                  placeholder={selectedGroup ? `Filter songs in ${selectedGroupInfo?.name || selectedGroup}...` : 'Filter songs, artists, albums, genres, folders...'}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                 />
@@ -916,7 +959,7 @@ export default function MusicPlayerView({
                 <option value="year">Sort: Year</option>
                 <option value="recent">Sort: Recently Added</option>
               </select>
-              {!(activeCategory === 'artist' && selectedGroup) && (
+              {!(GROUPED_CATEGORIES.includes(activeCategory) && selectedGroup) && (
                 <>
                   <button type="button" className="btn-primary text-xs" style={{ padding: '0.38rem 0.7rem' }} onClick={() => handlePlayAll(false)} disabled={visibleTracks.length === 0}>
                     <Play size={12} /> Play All
@@ -927,44 +970,6 @@ export default function MusicPlayerView({
                 </>
               )}
             </div>
-
-        {/* Category Groups Strip (Folders / Artists / Albums / Genres / Years / Playlists) */}
-        {categoryGroups.length > 0 && (
-          <div className="mp-groups-strip">
-            {activeCategory !== 'playlist' && (
-              <button
-                type="button"
-                className={`mp-group-pill ${selectedGroup === '' ? 'active' : ''}`}
-                onClick={() => setSelectedGroup('')}
-              >
-                All ({tracks.length})
-              </button>
-            )}
-            {categoryGroups.map((g) => (
-              <div key={g.key} className={`mp-group-pill ${selectedGroup === g.key ? 'active' : ''}`}>
-                <button
-                  type="button"
-                  className="mp-group-pill-btn"
-                  onClick={() => setSelectedGroup(g.key)}
-                  title={g.label}
-                >
-                  <span className="truncate" style={{ maxWidth: '180px' }}>{g.label}</span>
-                  <span className="mp-count-pill">{g.count}</span>
-                </button>
-                {g.isPlaylist && (
-                  <button
-                    type="button"
-                    className="mp-dir-remove"
-                    onClick={() => handleDeletePlaylist(g.key)}
-                    title="Delete playlist"
-                  >
-                    <Trash2 size={11} />
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
 
         {/* Track List */}
         <div className="mp-track-list">
@@ -1092,8 +1097,8 @@ export default function MusicPlayerView({
         )}
       </div>
 
-      {/* RIGHT PANE: Now Playing + Live Synced Lyrics (hidden on full-screen Artists directory) */}
-      {!isArtistsDirectoryFullScreen && (
+      {/* RIGHT PANE: Now Playing + Live Synced Lyrics (hidden on full-screen directory grid) */}
+      {!isDirectoryFullScreen && (
       <aside className="mp-now-playing">
         {!nowPlayingTrack ? (
           <div className="mp-empty-now">
