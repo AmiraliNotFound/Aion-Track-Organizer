@@ -2420,15 +2420,24 @@ def _default_organizer_dir() -> str:
     return _get_exe_dir()
 
 
+def _default_player_dir() -> str:
+    env_dir = (os.getenv("AION_PLAYER_DIR") or "").strip()
+    if env_dir and os.path.isdir(env_dir):
+        return env_dir
+    return _default_library_dir()
+
+
 @app.get("/api/config/defaults")
 def get_config_defaults():
-    """Returns default directory paths (honors user overrides in .env, else sensible defaults)."""
+    """Returns default directory paths (Organizer and Player are kept independent)."""
     return {
         "success": True,
         "default_scan_dir": _default_organizer_dir(),
+        "default_player_dir": _default_player_dir(),
         "default_output_dir": _default_download_dir(),
         "default_library_dir": _default_library_dir(),
         "custom_organizer_dir": (os.getenv("AION_ORGANIZER_DIR") or "").strip(),
+        "custom_player_dir": (os.getenv("AION_PLAYER_DIR") or "").strip(),
         "custom_download_dir": (os.getenv("AION_DOWNLOAD_DIR") or "").strip(),
         "custom_library_dir": (os.getenv("AION_LIBRARY_DIR") or "").strip(),
         "env_path": _resolve_env_file_path(),
@@ -2437,15 +2446,17 @@ def get_config_defaults():
 
 class DefaultsUpdateRequest(BaseModel):
     organizer_dir: Optional[str] = ""
+    player_dir: Optional[str] = ""
     download_dir: Optional[str] = ""
     library_dir: Optional[str] = ""
 
 
 @app.post("/api/config/defaults")
 def save_config_defaults(req: DefaultsUpdateRequest):
-    """Persists user-configured default directories to local .env and applies live."""
+    """Persists user-configured default directories to Drive C user.env and applies live."""
     updates = {
         "AION_ORGANIZER_DIR": (req.organizer_dir or "").strip(),
+        "AION_PLAYER_DIR": (req.player_dir or "").strip(),
         "AION_DOWNLOAD_DIR": (req.download_dir or "").strip(),
         "AION_LIBRARY_DIR": (req.library_dir or "").strip(),
     }
@@ -2493,6 +2504,7 @@ def save_config_defaults(req: DefaultsUpdateRequest):
         "success": True,
         "env_path": env_path,
         "default_scan_dir": _default_organizer_dir(),
+        "default_player_dir": _default_player_dir(),
         "default_output_dir": _default_download_dir(),
         "default_library_dir": _default_library_dir(),
     }

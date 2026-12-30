@@ -174,6 +174,13 @@ export default function MusicPlayerView({
       });
   }, [apiBase]);
 
+  // Seed Player source dir from independent Default Music Player Folder if none configured yet
+  useEffect(() => {
+    if (defaultSourceDir && sourceDirs.length === 0) {
+      setSourceDirs([defaultSourceDir]);
+    }
+  }, [defaultSourceDir]);
+
   // Persist source dirs (localStorage + Drive C preferences.json)
   useEffect(() => {
     try {

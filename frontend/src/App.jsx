@@ -1022,6 +1022,8 @@ export default function App() {
   const [isSavingApiKeys, setIsSavingApiKeys] = useState(false);
   const [apiKeysEnvPath, setApiKeysEnvPath] = useState('');
   const [defaultOrganizerDraft, setDefaultOrganizerDraft] = useState('');
+  const [defaultPlayerDraft, setDefaultPlayerDraft] = useState('');
+  const [defaultPlayerDir, setDefaultPlayerDir] = useState('');
   const [defaultDownloadDraft, setDefaultDownloadDraft] = useState('');
   const [defaultLibraryDraft, setDefaultLibraryDraft] = useState('');
   const [isSavingDefaults, setIsSavingDefaults] = useState(false);
@@ -1105,6 +1107,8 @@ export default function App() {
       const data = await res.json();
       if (res.ok && data.success) {
         setDefaultOrganizerDraft(data.custom_organizer_dir || '');
+        setDefaultPlayerDraft(data.custom_player_dir || data.default_player_dir || '');
+        setDefaultPlayerDir(data.default_player_dir || '');
         setDefaultDownloadDraft(data.custom_download_dir || data.default_output_dir || '');
         setDefaultLibraryDraft(data.custom_library_dir || data.default_library_dir || '');
       }
@@ -1119,6 +1123,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           organizer_dir: defaultOrganizerDraft,
+          player_dir: defaultPlayerDraft,
           download_dir: defaultDownloadDraft,
           library_dir: defaultLibraryDraft,
         }),
@@ -1126,6 +1131,7 @@ export default function App() {
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
         if (data.default_scan_dir) setScanPath(data.default_scan_dir);
+        if (data.default_player_dir !== undefined) setDefaultPlayerDir(data.default_player_dir);
         if (data.default_output_dir) setDownloadOutputDir(data.default_output_dir);
         if (data.default_library_dir !== undefined) setLibraryCheckDir(data.default_library_dir);
         showStatus('Default directories saved & applied!', 'success');
@@ -4168,7 +4174,7 @@ export default function App() {
           {activeTab === 'player' && (
             <MusicPlayerView
               apiBase={API_BASE}
-              defaultSourceDir={scanPath}
+              defaultSourceDir={defaultPlayerDir}
               playingFile={playingFile}
               isPlaying={isPlaying}
               audioCurrentTime={audioCurrentTime}
@@ -5260,6 +5266,31 @@ export default function App() {
                               onClick={() =>
                                 browseForFolder(defaultOrganizerDraft || scanPath, 'Select Default Organizer Folder', (chosen) => {
                                   if (chosen) setDefaultOrganizerDraft(chosen);
+                                })
+                              }
+                            >
+                              <FolderOpen size={12} /> Browse
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="meta-field">
+                          <label>Default Music Player Folder (independent from Organizer)</label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              className="detail-input text-xs flex-1"
+                              placeholder="e.g. D:\MUSICS\Corrected"
+                              value={defaultPlayerDraft}
+                              onChange={(e) => setDefaultPlayerDraft(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn-xs flex-shrink-0"
+                              disabled={isBrowsingFolder}
+                              onClick={() =>
+                                browseForFolder(defaultPlayerDraft || defaultLibraryDraft || '', 'Select Default Music Player Folder', (chosen) => {
+                                  if (chosen) setDefaultPlayerDraft(chosen);
                                 })
                               }
                             >
