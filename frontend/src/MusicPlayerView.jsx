@@ -133,19 +133,54 @@ export default function MusicPlayerView({
     }
   }, [activeCategory, selectedGroup]);
 
-  // Persist source dirs
+  const playerPrefsLoadedRef = useRef(false);
+
+  // Hydrate Player source dirs & favorites from persistent Drive C preferences
+  useEffect(() => {
+    fetch(`${apiBase}/user-data/preferences`)
+      .then((r) => r.json())
+      .then((data) => {
+        if (data && data.success && data.preferences) {
+          const p = data.preferences;
+          if (Array.isArray(p.player_dirs) && p.player_dirs.length > 0) {
+            setSourceDirs(p.player_dirs);
+          }
+          if (Array.isArray(p.player_favorites)) {
+            setFavorites(p.player_favorites);
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        playerPrefsLoadedRef.current = true;
+      });
+  }, [apiBase]);
+
+  // Persist source dirs (localStorage + Drive C preferences.json)
   useEffect(() => {
     try {
       localStorage.setItem('aion_player_dirs', JSON.stringify(sourceDirs));
     } catch {}
-  }, [sourceDirs]);
+    if (!playerPrefsLoadedRef.current) return;
+    fetch(`${apiBase}/user-data/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preferences: { player_dirs: sourceDirs } }),
+    }).catch(() => {});
+  }, [sourceDirs, apiBase]);
 
-  // Persist favorites
+  // Persist favorites (localStorage + Drive C preferences.json)
   useEffect(() => {
     try {
       localStorage.setItem('aion_player_favorites', JSON.stringify(favorites));
     } catch {}
-  }, [favorites]);
+    if (!playerPrefsLoadedRef.current) return;
+    fetch(`${apiBase}/user-data/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preferences: { player_favorites: favorites } }),
+    }).catch(() => {});
+  }, [favorites, apiBase]);
 
   // Load playlists from backend on mount
   useEffect(() => {

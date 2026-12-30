@@ -893,6 +893,79 @@ export default function App() {
   const [defaultDownloadDraft, setDefaultDownloadDraft] = useState('');
   const [defaultLibraryDraft, setDefaultLibraryDraft] = useState('');
   const [isSavingDefaults, setIsSavingDefaults] = useState(false);
+  const [userDataDir, setUserDataDir] = useState('');
+  const prefsLoadedRef = useRef(false);
+
+  // Hydrate persistent UI preferences from Drive C (%APPDATA%\AionTrackOrganizer\preferences.json)
+  useEffect(() => {
+    fetch(`${API_BASE}/user-data/preferences`)
+      .then((r) => r.json())
+      .then((data) => {
+        if (data && data.success) {
+          if (data.data_dir) setUserDataDir(data.data_dir);
+          const p = data.preferences || {};
+          if (p.appTheme) setAppTheme(p.appTheme);
+          if (p.fixOptions && typeof p.fixOptions === 'object') {
+            setFixOptions((prev) => ({ ...prev, ...p.fixOptions }));
+          }
+          if (typeof p.organizeEnabled === 'boolean') setOrganizeEnabled(p.organizeEnabled);
+          if (typeof p.organizePattern === 'string' && p.organizePattern) setOrganizePattern(p.organizePattern);
+          if (typeof p.customOutDir === 'string') setCustomOutDir(p.customOutDir);
+          if (typeof p.resolverMode === 'string' && p.resolverMode) setResolverMode(p.resolverMode);
+          if (typeof p.useGeminiFinal === 'boolean') setUseGeminiFinal(p.useGeminiFinal);
+          if (typeof p.useSmartSearch === 'boolean') setUseSmartSearch(p.useSmartSearch);
+          if (typeof p.includeRemixes === 'boolean') setIncludeRemixes(p.includeRemixes);
+          if (typeof p.cleanDownloadedTags === 'boolean') setCleanDownloadedTags(p.cleanDownloadedTags);
+          if (typeof p.checkLibraryExists === 'boolean') setCheckLibraryExists(p.checkLibraryExists);
+          if (typeof p.hideAlreadyExisting === 'boolean') setHideAlreadyExisting(p.hideAlreadyExisting);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        prefsLoadedRef.current = true;
+      });
+  }, []);
+
+  // Auto-save UI preferences to Drive C whenever they change
+  useEffect(() => {
+    if (!prefsLoadedRef.current) return;
+    const timer = setTimeout(() => {
+      fetch(`${API_BASE}/user-data/preferences`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preferences: {
+            appTheme,
+            fixOptions,
+            organizeEnabled,
+            organizePattern,
+            customOutDir,
+            resolverMode,
+            useGeminiFinal,
+            useSmartSearch,
+            includeRemixes,
+            cleanDownloadedTags,
+            checkLibraryExists,
+            hideAlreadyExisting,
+          },
+        }),
+      }).catch(() => {});
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [
+    appTheme,
+    fixOptions,
+    organizeEnabled,
+    organizePattern,
+    customOutDir,
+    resolverMode,
+    useGeminiFinal,
+    useSmartSearch,
+    includeRemixes,
+    cleanDownloadedTags,
+    checkLibraryExists,
+    hideAlreadyExisting,
+  ]);
 
   const fetchDefaultDirsConfig = async () => {
     try {
@@ -4927,6 +5000,28 @@ export default function App() {
                             </button>
                           </div>
                         </div>
+
+                        {userDataDir && (
+                          <div className="api-key-row flex items-center justify-between gap-3 flex-wrap">
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-semibold text-primary">
+                                Persistent User Data Folder (survives updates &amp; reinstalls)
+                              </div>
+                              <div className="text-xxs font-mono text-muted truncate" title={userDataDir}>
+                                {userDataDir}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn-xs flex-shrink-0"
+                              onClick={() => {
+                                fetch(`${API_BASE}/user-data/open-folder`, { method: 'POST' }).catch(() => {});
+                              }}
+                            >
+                              <FolderOpen size={12} /> Open Data Folder
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
 

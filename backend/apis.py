@@ -8,9 +8,12 @@ import urllib.parse
 import requests
 import google.generativeai as genai
 from dotenv import load_dotenv
+from backend.user_data import get_persistent_env_path
 
-# Try loading .env from AION_APP_DIR, next to executable (frozen), CWD, backend/.env, then root .env
-_env_candidates = []
+# Load persistent user.env from Drive C (%APPDATA%\AionTrackOrganizer\user.env) first,
+# auto-migrating any legacy .env on first run.
+_persistent_env = get_persistent_env_path()
+_env_candidates = [_persistent_env]
 _aion_app_dir = (os.getenv("AION_APP_DIR") or "").strip()
 if _aion_app_dir:
     _env_candidates.extend([

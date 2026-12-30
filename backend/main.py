@@ -14,6 +14,14 @@ from typing import Optional, Dict, Any
 from contextlib import asynccontextmanager
 
 from backend.setup_binaries import download_fpcalc
+from backend.user_data import (
+    get_user_data_dir,
+    get_persistent_env_path,
+    get_persistent_playlists_path,
+    get_persistent_preferences_path,
+    load_preferences,
+    save_preferences,
+)
 from backend.tagger import read_tags, write_tags, extract_cover, find_links_in_file_tags, purge_links_from_file_tags
 from backend.converter import transcode_audio
 from backend.scrapers import (
@@ -1062,20 +1070,7 @@ def _apply_tags_to_file(req: TagWriteRequest) -> dict:
 
 
 def _resolve_playlists_file() -> str:
-    app_dir = (os.getenv("AION_APP_DIR") or "").strip()
-    if app_dir:
-        repo_playlists = os.path.join(app_dir, "Aion-Track-Organizer", "playlists.json")
-        if os.path.isdir(os.path.dirname(repo_playlists)):
-            return repo_playlists
-    if getattr(sys, "frozen", False):
-        local_app_data = os.getenv("LOCALAPPDATA") or os.path.expanduser("~")
-        data_dir = os.path.join(local_app_data, "AionTrackOrganizer")
-        os.makedirs(data_dir, exist_ok=True)
-        return os.path.join(data_dir, "playlists.json")
-    return os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "playlists.json",
-    )
+    return get_persistent_playlists_path()
 
 
 _PLAYER_PLAYLISTS_FILE = _resolve_playlists_file()
@@ -1445,10 +1440,7 @@ def gemini_extract_endpoint(req: GeminiRequest):
 
 
 def save_models_to_env(model_names: list[str]):
-    if getattr(sys, "frozen", False):
-        env_path = os.path.join(os.path.dirname(os.path.abspath(sys.executable)), ".env")
-    else:
-        env_path = os.path.join(os.path.dirname(__file__), ".env")
+    env_path = get_persistent_env_path()
     lines = []
     if os.path.exists(env_path):
         with open(env_path, "r", encoding="utf-8") as f:
@@ -2476,24 +2468,56 @@ _MANAGED_API_KEYS = [
 
 
 def _resolve_env_file_path() -> str:
-    app_dir = (os.getenv("AION_APP_DIR") or "").strip()
-    candidates = []
-    if app_dir:
-        candidates.extend([
-            os.path.join(app_dir, "Aion-Track-Organizer", "backend", ".env"),
-            os.path.join(app_dir, ".env"),
-        ])
-    if getattr(sys, "frozen", False):
-        candidates.append(os.path.join(os.path.dirname(os.path.abspath(sys.executable)), ".env"))
-    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
-    for c in candidates:
-        if os.path.isfile(c):
-            return c
-    if app_dir and os.path.isdir(os.path.join(app_dir, "Aion-Track-Organizer", "backend")):
-        return os.path.join(app_dir, "Aion-Track-Organizer", "backend", ".env")
-    if app_dir and os.path.isdir(app_dir):
-        return os.path.join(app_dir, ".env")
-    return candidates[-1]
+    return get_persistent_env_path()
+
+
+@app.get("/api/user-data/info")
+def get_user_data_info():
+    """Returns the persistent Drive C user-data directory and stored file paths."""
+    return {
+        "success": True,
+        "data_dir": get_user_data_dir(),
+        "env_path": get_persistent_env_path(),
+        "playlists_path": get_persistent_playlists_path(),
+        "preferences_path": get_persistent_preferences_path(),
+    }
+
+
+@app.get("/api/user-data/preferences")
+def get_user_preferences():
+    """Returns all saved UI preferences stored persistently on Drive C."""
+    return {
+        "success": True,
+        "data_dir": get_user_data_dir(),
+        "preferences": load_preferences(),
+    }
+
+
+class PreferencesPatchRequest(BaseModel):
+    preferences: Dict[str, Any]
+
+
+@app.post("/api/user-data/preferences")
+def update_user_preferences(req: PreferencesPatchRequest):
+    """Merges and persists UI preferences into %APPDATA%\\AionTrackOrganizer\\preferences.json."""
+    updated = save_preferences(req.preferences or {})
+    return {
+        "success": True,
+        "data_dir": get_user_data_dir(),
+        "preferences": updated,
+    }
+
+
+@app.post("/api/user-data/open-folder")
+def open_user_data_folder():
+    """Opens the persistent Drive C user-data folder in Windows Explorer."""
+    data_dir = get_user_data_dir()
+    try:
+        if sys.platform == "win32":
+            os.startfile(data_dir)
+        return {"success": True, "data_dir": data_dir}
+    except Exception as e:
+        return {"success": False, "error": str(e), "data_dir": data_dir}
 
 
 def _mask_secret(val: str) -> str:
