@@ -97,10 +97,12 @@ export default function MusicPlayerView({
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [playlistMenuTrack, setPlaylistMenuTrack] = useState(null);
 
-  // Live lyrics lookup for the currently playing song when missing lyrics
+  // Live lyrics lookup & direct metadata fix state
   const [fetchedLyricsMap, setFetchedLyricsMap] = useState({});
   const [isFindingNowLyrics, setIsFindingNowLyrics] = useState(false);
   const [isSavingNowLyrics, setIsSavingNowLyrics] = useState(false);
+  const [fixingTrackPath, setFixingTrackPath] = useState('');
+  const [coverBustMap, setCoverBustMap] = useState({});
   const activeLyricRef = useRef(null);
 
   // Persist source dirs
@@ -602,6 +604,73 @@ export default function MusicPlayerView({
     }
   };
 
+  const handleFixTrackMetadata = async (track) => {
+    if (!track?.file_path || fixingTrackPath) return;
+    const label = track.tags?.title || track.file_name;
+    setFixingTrackPath(track.file_path);
+    showStatus(`Fixing metadata for "${label}" from official sites...`, 'info', 0);
+    try {
+      const attemptFix = async () => {
+        const res = await fetch(`${apiBase}/resolve-and-embed`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            file_paths: [track.file_path],
+            resolver_mode: 'official',
+            fallback_to_pipeline: true,
+            min_confidence: 45.0,
+            organize: false,
+            fix_metadata: true,
+            fix_cover: true,
+            fix_lyrics: true,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        return { ok: res.ok && data.embedded > 0, data };
+      };
+
+      let result = await attemptFix();
+      if (!result.ok) {
+        await new Promise((r) => setTimeout(r, 300));
+        result = await attemptFix();
+      }
+
+      if (result.ok) {
+        const r0 = (result.data.results && result.data.results[0]) || {};
+        setTracks((prev) =>
+          prev.map((t) =>
+            t.file_path === track.file_path
+              ? {
+                  ...t,
+                  tags: {
+                    ...t.tags,
+                    title: r0.title || t.tags?.title,
+                    artist: r0.artist || t.tags?.artist,
+                    album: r0.album || t.tags?.album,
+                    year: r0.year || t.tags?.year,
+                    genre: r0.genre || t.tags?.genre,
+                    has_cover: r0.has_cover !== null && r0.has_cover !== undefined ? r0.has_cover : t.tags?.has_cover,
+                    lyrics: r0.lyrics || t.tags?.lyrics || '',
+                    synced_lyrics: r0.synced_lyrics || t.tags?.synced_lyrics || '',
+                  },
+                }
+              : t
+          )
+        );
+        setCoverBustMap((prev) => ({ ...prev, [track.file_path]: Date.now() }));
+        const srcText = r0.sources_used?.length ? ` (${r0.sources_used.join(', ')})` : '';
+        showStatus(`Fixed & embedded metadata for "${r0.title || label}"${srcText}!`, 'success');
+      } else {
+        const errMsg = result.data?.results?.[0]?.error || result.data?.detail || 'No confident official match found';
+        showStatus(`Could not auto-fix "${label}": ${errMsg}`, 'warning');
+      }
+    } catch {
+      showStatus('Failed to connect to metadata resolver', 'error');
+    } finally {
+      setFixingTrackPath('');
+    }
+  };
+
   const handleDeleteTrackFromDisk = async (track) => {
     if (!track?.file_path) return;
     const label = track.tags?.title || track.file_name;
@@ -647,10 +716,11 @@ export default function MusicPlayerView({
     onPlayTrack(visibleTracks[idx], visibleTracks);
   };
 
-  const coverUrlFor = (track) =>
-    track?.tags?.has_cover && track?.file_path
-      ? `${apiBase}/cover?path=${encodeURIComponent(track.file_path)}`
-      : null;
+  const coverUrlFor = (track) => {
+    if (!track?.tags?.has_cover || !track?.file_path) return null;
+    const bust = coverBustMap[track.file_path];
+    return `${apiBase}/cover?path=${encodeURIComponent(track.file_path)}${bust ? `&v=${bust}` : ''}`;
+  };
 
   const activeCategoryMeta = CATEGORIES.find((c) => c.id === activeCategory) || CATEGORIES[0];
   const ActiveCategoryIcon = activeCategoryMeta.icon;
@@ -737,26 +807,6 @@ export default function MusicPlayerView({
             })}
           </div>
         </div>
-
-        {/* Quick Create Playlist */}
-        <div className="mp-section">
-          <div className="mp-section-header">
-            <span>New Playlist</span>
-          </div>
-          <form className="flex gap-1" onSubmit={handleCreatePlaylist}>
-            <input
-              type="text"
-              className="detail-input text-xs flex-1"
-              style={{ padding: '0.32rem 0.5rem' }}
-              placeholder="Playlist name..."
-              value={newPlaylistName}
-              onChange={(e) => setNewPlaylistName(e.target.value)}
-            />
-            <button type="submit" className="btn-secondary text-xs" style={{ padding: '0.3rem 0.5rem' }} title="Create playlist">
-              <Plus size={13} />
-            </button>
-          </form>
-        </div>
       </aside>
 
       {/* CENTER: Full-Screen Category Directory Grid OR Detail Page OR Standard Track List */}
@@ -793,6 +843,21 @@ export default function MusicPlayerView({
                 <option value="songs">Sort: Most Songs</option>
                 {activeCategory === 'artist' && <option value="albums">Sort: Most Albums</option>}
               </select>
+              {activeCategory === 'playlist' && (
+                <form className="flex items-center gap-1" onSubmit={handleCreatePlaylist}>
+                  <input
+                    type="text"
+                    className="detail-input text-xs"
+                    style={{ width: '165px', padding: '0.34rem 0.55rem' }}
+                    placeholder="New playlist name..."
+                    value={newPlaylistName}
+                    onChange={(e) => setNewPlaylistName(e.target.value)}
+                  />
+                  <button type="submit" className="btn-primary text-xs" style={{ padding: '0.36rem 0.65rem' }}>
+                    <Plus size={13} /> Add Playlist
+                  </button>
+                </form>
+              )}
             </div>
 
             <div className="mp-artists-grid">
@@ -806,7 +871,7 @@ export default function MusicPlayerView({
                   <ActiveCategoryIcon size={34} className="mx-auto mb-2 opacity-60" />
                   <p className="text-xs">
                     {activeCategory === 'playlist'
-                      ? 'No playlists yet. Create one in the left sidebar.'
+                      ? 'No playlists yet. Type a name above and click Add Playlist.'
                       : `No ${activeCategoryMeta.label.toLowerCase()} found.`}
                   </p>
                 </div>
@@ -1126,6 +1191,19 @@ export default function MusicPlayerView({
                     </div>
                     <button
                       type="button"
+                      className="mp-icon-btn"
+                      disabled={Boolean(fixingTrackPath)}
+                      onClick={() => handleFixTrackMetadata(track)}
+                      title={`Fix metadata, cover art & lyrics for "${track.tags?.title || track.file_name}"`}
+                    >
+                      {fixingTrackPath === track.file_path ? (
+                        <RefreshCw size={13} className="animate-spin" />
+                      ) : (
+                        <Sparkles size={13} />
+                      )}
+                    </button>
+                    <button
+                      type="button"
                       className="mp-icon-btn mp-delete-btn"
                       onClick={() => handleDeleteTrackFromDisk(track)}
                       title={`Permanently delete "${track.file_name}" from disk`}
@@ -1169,7 +1247,7 @@ export default function MusicPlayerView({
                     .filter((x) => x && x !== 'Unknown Album' && x !== 'Unknown Genre')
                     .join(' · ')}
                 </div>
-                <div className="flex items-center gap-1 mt-2">
+                <div className="flex items-center gap-1 mt-2 flex-wrap">
                   <button
                     type="button"
                     className={`btn-xs ${playerShuffle ? 'active-mode' : ''}`}
@@ -1185,6 +1263,20 @@ export default function MusicPlayerView({
                     title="Cycle Repeat Mode (Off / All / One)"
                   >
                     <Repeat size={11} /> {playerRepeat === 'off' ? 'Repeat Off' : playerRepeat === 'all' ? 'Repeat All' : 'Repeat 1'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-xs"
+                    disabled={Boolean(fixingTrackPath)}
+                    onClick={() => handleFixTrackMetadata(nowPlayingTrack)}
+                    title="Resolve & embed official metadata, cover art, and synced lyrics into this file"
+                  >
+                    {fixingTrackPath === nowPlayingTrack.file_path ? (
+                      <RefreshCw size={11} className="animate-spin" />
+                    ) : (
+                      <Sparkles size={11} />
+                    )}{' '}
+                    {fixingTrackPath === nowPlayingTrack.file_path ? 'Fixing...' : 'Fix Metadata'}
                   </button>
                   <button
                     type="button"
