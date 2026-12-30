@@ -313,7 +313,7 @@ def scan_directory(path: str = Query(..., description="Absolute path of the dire
         for tr in native.get("tracks") or []:
             tr["tags"] = standardize_metadata(tr.get("tags") or {})
             files_list.append(tr)
-        return {"files": files_list, "count": len(files_list)}
+        return {"success": True, "files": files_list, "count": len(files_list)}
         
     supported_extensions = {".mp3", ".flac", ".m4a", ".mp4", ".wav"}
     files_list = []
