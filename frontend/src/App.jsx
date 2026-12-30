@@ -29,17 +29,69 @@ import {
   Cpu,
   Trash2,
   ArrowUp,
-  ArrowDown
+  ArrowDown,
+  Link2,
+  Download,
+  ExternalLink,
+  Globe,
+  Power,
+  Palette,
+  Headphones
 } from 'lucide-react';
+import MusicPlayerView from './MusicPlayerView';
 
 const API_BASE = import.meta.env.DEV ? 'http://localhost:8000/api' : '/api';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('organizer');
+  const [appTheme, setAppTheme] = useState(() => {
+    try {
+      return localStorage.getItem('aion_theme') || 'midnight-blue';
+    } catch {
+      return 'midnight-blue';
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', appTheme);
+    try {
+      localStorage.setItem('aion_theme', appTheme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [appTheme]);
+
+  const APP_THEMES = [
+    {
+      id: 'midnight-blue',
+      name: 'Midnight Blue',
+      desc: 'Deep sapphire night with layered blue gradients and azure accents.',
+      swatchClass: 'swatch-midnight-blue',
+    },
+    {
+      id: 'ocean-cobalt',
+      name: 'Ocean Cobalt',
+      desc: 'Cool navy-to-cobalt twilight gradient with crisp sky highlights.',
+      swatchClass: 'swatch-ocean-cobalt',
+    },
+    {
+      id: 'ribbon-amber',
+      name: 'Ribbon Amber',
+      desc: 'Blue-black night with warm lit-window amber accents.',
+      swatchClass: 'swatch-ribbon-amber',
+    },
+    {
+      id: 'emerald-night',
+      name: 'Emerald Night',
+      desc: 'Deep slate-forest gradient with soft emerald accents.',
+      swatchClass: 'swatch-emerald-night',
+    },
+  ];
   const [scanPath, setScanPath] = useState('');
   const [files, setFiles] = useState([]);
   const [selectedFile, setSelectedFile] = useState(null);
   const [isScanning, setIsScanning] = useState(false);
+  const [isBrowsingFolder, setIsBrowsingFolder] = useState(false);
   const [isIdentifying, setIsIdentifying] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   
@@ -47,17 +99,38 @@ export default function App() {
   const [editedMeta, setEditedMeta] = useState(null);
   const [manualSearchQuery, setManualSearchQuery] = useState('');
   const [lyricsTab, setLyricsTab] = useState('plain');
+  const [lyricsSearchQuery, setLyricsSearchQuery] = useState('');
+  const [lyricsCandidates, setLyricsCandidates] = useState([]);
+  const [isSearchingLyrics, setIsSearchingLyrics] = useState(false);
+  const [isExportingLrc, setIsExportingLrc] = useState(false);
+  const [syncStudioLines, setSyncStudioLines] = useState([]);
+  const [syncStudioTimestamps, setSyncStudioTimestamps] = useState({});
+  const [syncStudioIndex, setSyncStudioIndex] = useState(0);
   const [statusMessage, setStatusMessage] = useState({ type: '', text: '' });
+
+  // Reset lyrics search & sync studio when switching selected track
+  useEffect(() => {
+    setLyricsCandidates([]);
+    setLyricsSearchQuery('');
+    setSyncStudioLines([]);
+    setSyncStudioTimestamps({});
+    setSyncStudioIndex(0);
+  }, [selectedFile?.file_path]);
 
   // In-App Audio Player State
   const audioRef = useRef(null);
+  const isSeekingRef = useRef(false);
   const [playingFile, setPlayingFile] = useState(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [audioCurrentTime, setAudioCurrentTime] = useState(0);
+  const [seekPreviewTime, setSeekPreviewTime] = useState(null);
   const [audioDuration, setAudioDuration] = useState(0);
   const [audioVolume, setAudioVolume] = useState(0.85);
   const [isMuted, setIsMuted] = useState(false);
   const [audioError, setAudioError] = useState('');
+  const [playerQueue, setPlayerQueue] = useState([]);
+  const [playerShuffle, setPlayerShuffle] = useState(false);
+  const [playerRepeat, setPlayerRepeat] = useState('off'); // 'off' | 'all' | 'one'
 
   const formatTime = (sec) => {
     if (!Number.isFinite(sec) || sec <= 0) return '0:00';
@@ -103,7 +176,9 @@ export default function App() {
     const audio = audioRef.current;
     if (!audio) return;
 
-    if (playingFile?.file_path === file.file_path) {
+    const trackKey = file.file_path || file.stream_url;
+    const currentKey = playingFile?.file_path || playingFile?.stream_url;
+    if (trackKey && currentKey === trackKey) {
       await togglePlayPause();
       return;
     }
@@ -112,7 +187,9 @@ export default function App() {
     setAudioCurrentTime(0);
     setAudioDuration(0);
     setAudioError('');
-    audio.src = `${API_BASE}/audio?path=${encodeURIComponent(file.file_path)}`;
+    audio.src = file.stream_url
+      ? file.stream_url
+      : `${API_BASE}/audio?path=${encodeURIComponent(file.file_path)}`;
     audio.volume = isMuted ? 0 : audioVolume;
     try {
       await audio.play();
@@ -124,22 +201,100 @@ export default function App() {
     }
   };
 
-  const playAdjacentTrack = (delta) => {
-    if (!playingFile || files.length === 0) return;
-    const idx = files.findIndex(f => f.file_path === playingFile.file_path);
-    if (idx === -1) return;
-    const nextIdx = idx + delta;
-    if (nextIdx >= 0 && nextIdx < files.length) {
-      playTrack(files[nextIdx]);
-    }
+  const playDownloaderTrack = (track) => {
+    if (!track?.best_url) return;
+    const streamUrl = `${API_BASE}/downloader/preview?url=${encodeURIComponent(track.best_url)}&referer=${encodeURIComponent(track.page_url || 'https://melonmusic.ir/')}`;
+    playTrack({
+      id: track.id,
+      file_path: `stream:${track.id}`,
+      stream_url: streamUrl,
+      file_name: `${track.artist} - ${track.title}.mp3`,
+      format: `${track.best_quality || '320'} kbps`,
+      cover_url: track.cover_url || '',
+      tags: { title: track.title, artist: track.artist },
+      is_remote_stream: true,
+    });
   };
 
-  const handleSeek = (e) => {
-    const nextTime = parseFloat(e.target.value);
+  const searchArtistOnline = (artistName) => {
+    const clean = (artistName || '').trim();
+    if (!clean || clean === 'Unknown Artist') return;
+    setDownloaderSearchMode('artist');
+    setDownloaderQuery(clean);
+    setActiveTab('downloader');
+    handleScraperSearch(null, clean, 'artist');
+  };
+
+  const playFromPlayerQueue = (track, queue) => {
+    if (Array.isArray(queue) && queue.length > 0) {
+      setPlayerQueue(queue);
+    }
+    playTrack(track);
+  };
+
+  const playAdjacentTrack = (delta, fromAutoEnd = false) => {
+    if (!playingFile) return;
+    if (fromAutoEnd && playerRepeat === 'one') {
+      const audio = audioRef.current;
+      if (audio) {
+        audio.currentTime = 0;
+        audio.play().catch(() => {});
+      }
+      return;
+    }
+    if (playingFile.is_remote_stream && downloaderResults.length > 0) {
+      const idx = downloaderResults.findIndex(t => t.id === playingFile.id);
+      if (idx === -1) return;
+      const nextIdx = idx + delta;
+      if (nextIdx >= 0 && nextIdx < downloaderResults.length) {
+        playDownloaderTrack(downloaderResults[nextIdx]);
+      }
+      return;
+    }
+    // Prefer Music Player queue if current track belongs to it
+    const activeList = playerQueue.some(f => f.file_path === playingFile.file_path)
+      ? playerQueue
+      : files;
+    if (activeList.length === 0) return;
+    const idx = activeList.findIndex(f => f.file_path === playingFile.file_path);
+    if (idx === -1) return;
+
+    if (playerShuffle && activeList.length > 1) {
+      let randIdx = idx;
+      while (randIdx === idx) {
+        randIdx = Math.floor(Math.random() * activeList.length);
+      }
+      playTrack(activeList[randIdx]);
+      return;
+    }
+
+    let nextIdx = idx + delta;
+    if (nextIdx >= activeList.length) {
+      if (playerRepeat === 'all') nextIdx = 0;
+      else return;
+    } else if (nextIdx < 0) {
+      if (playerRepeat === 'all') nextIdx = activeList.length - 1;
+      else return;
+    }
+    playTrack(activeList[nextIdx]);
+  };
+
+  const commitSeek = (nextTime) => {
     const audio = audioRef.current;
     if (audio && Number.isFinite(nextTime)) {
-      audio.currentTime = nextTime;
-      setAudioCurrentTime(nextTime);
+      const clamped = Math.max(0, Math.min(nextTime, Number.isFinite(audio.duration) ? audio.duration : nextTime));
+      audio.currentTime = clamped;
+      setAudioCurrentTime(clamped);
+    }
+    setSeekPreviewTime(null);
+  };
+
+  const handleSeekChange = (e) => {
+    const nextTime = parseFloat(e.target.value);
+    if (!Number.isFinite(nextTime)) return;
+    setSeekPreviewTime(nextTime);
+    if (!isSeekingRef.current) {
+      commitSeek(nextTime);
     }
   };
 
@@ -163,10 +318,78 @@ export default function App() {
   // Organization Options
   const [customOutDir, setCustomOutDir] = useState('');
 
+  // Official-Website Metadata Resolver mode ('official' default, or 'pipeline' fallback)
+  const [resolverMode, setResolverMode] = useState(() => {
+    try {
+      return localStorage.getItem('aion_resolver_mode') || 'official';
+    } catch {
+      return 'official';
+    }
+  });
+  const handleResolverModeChange = (mode) => {
+    setResolverMode(mode);
+    try {
+      localStorage.setItem('aion_resolver_mode', mode);
+    } catch {}
+  };
+
+  // Selective Check & Fix options (Metadata, Cover Photo, Lyrics, or All)
+  const [fixOptions, setFixOptions] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('aion_fix_options') || '{}');
+      return {
+        metadata: saved.metadata !== undefined ? Boolean(saved.metadata) : true,
+        cover: saved.cover !== undefined ? Boolean(saved.cover) : true,
+        lyrics: saved.lyrics !== undefined ? Boolean(saved.lyrics) : true,
+      };
+    } catch {
+      return { metadata: true, cover: true, lyrics: true };
+    }
+  });
+  const allFixSelected = fixOptions.metadata && fixOptions.cover && fixOptions.lyrics;
+  const anyFixSelected = fixOptions.metadata || fixOptions.cover || fixOptions.lyrics;
+  const toggleFixOption = (key) => {
+    setFixOptions(prev => {
+      const next = key === 'all'
+        ? (() => {
+            const target = !(prev.metadata && prev.cover && prev.lyrics);
+            return { metadata: target, cover: target, lyrics: target };
+          })()
+        : { ...prev, [key]: !prev[key] };
+      try {
+        localStorage.setItem('aion_fix_options', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+
   // Diff Modal
   const [showDiffModal, setShowDiffModal] = useState(false);
   const [originalMeta, setOriginalMeta] = useState(null);
   const [proposedMeta, setProposedMeta] = useState(null);
+  const [diffSelections, setDiffSelections] = useState({});
+
+  const buildDiffSelections = (orig, prop) => {
+    const selections = {};
+    const fields = ['title', 'artist', 'album', 'album_artist', 'year', 'genre', 'track_number', 'disc_number', 'bpm', 'key'];
+    fields.forEach(key => {
+      const oldVal = orig?.[key] !== undefined && orig?.[key] !== null ? String(orig[key]) : '';
+      const newVal = prop?.[key] !== undefined && prop?.[key] !== null ? String(prop[key]) : '';
+      selections[key] = fixOptions.metadata && oldVal !== newVal && newVal !== '';
+    });
+    selections.cover_url = fixOptions.cover && Boolean(prop?.cover_url);
+    selections.lyrics = fixOptions.lyrics && Boolean(prop?.lyrics || prop?.synced_lyrics);
+    selections.rename_file = fixOptions.metadata;
+    return selections;
+  };
+
+  const openDiffPanel = (file, orig, prop) => {
+    setSelectedFile(file);
+    setOriginalMeta(orig);
+    setProposedMeta(prop);
+    setDiffSelections(buildDiffSelections(orig, prop));
+    setShowDiffModal(true);
+  };
 
   // Transcoder State
   const [selectedTranscodeFiles, setSelectedTranscodeFiles] = useState([]);
@@ -174,6 +397,153 @@ export default function App() {
   const [targetBitrate, setTargetBitrate] = useState('320k');
   const [deleteSource, setDeleteSource] = useState(false);
   const [transcodeProgress, setTranscodeProgress] = useState({});
+
+  // Music Downloader (Web Scraper) State
+  const [scraperProviders, setScraperProviders] = useState([]);
+  const [downloaderSearchMode, setDownloaderSearchMode] = useState('artist');
+  const [downloaderQuery, setDownloaderQuery] = useState('');
+  const [downloaderResults, setDownloaderResults] = useState([]);
+  const [downloaderTotal, setDownloaderTotal] = useState(null);
+  const [isSearchingScraper, setIsSearchingScraper] = useState(false);
+  const [downloaderError, setDownloaderError] = useState('');
+  const [downloadOutputDir, setDownloadOutputDir] = useState('');
+  const [checkLibraryExists, setCheckLibraryExists] = useState(true);
+  const [libraryCheckDir, setLibraryCheckDir] = useState('');
+  const [hideAlreadyExisting, setHideAlreadyExisting] = useState(false);
+  const [downloaderExistingCount, setDownloaderExistingCount] = useState(0);
+  const [downloaderNewCount, setDownloaderNewCount] = useState(0);
+  const [resolvedArtistInfo, setResolvedArtistInfo] = useState(null);
+  const [includeRemixes, setIncludeRemixes] = useState(true);
+  const [cleanDownloadedTags, setCleanDownloadedTags] = useState(true);
+  const [downloadStates, setDownloadStates] = useState({});
+
+  useEffect(() => {
+    const loadScraperProviders = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/downloader/providers`);
+        const data = await res.json();
+        if (res.ok && data.success) {
+          if (Array.isArray(data.providers)) {
+            setScraperProviders(data.providers);
+          }
+          if (data.default_output_dir) {
+            setDownloadOutputDir(prev => prev || data.default_output_dir);
+          }
+          if (data.default_library_dir) {
+            setLibraryCheckDir(prev => prev || data.default_library_dir);
+          }
+        }
+      } catch (err) {
+        console.error('Failed to load downloader defaults:', err);
+      }
+    };
+    loadScraperProviders();
+  }, []);
+
+  const handleScraperSearch = async (e, overrideQuery = null, overrideMode = null) => {
+    if (e && e.preventDefault) e.preventDefault();
+    const q = (overrideQuery !== null ? overrideQuery : downloaderQuery).trim();
+    const mode = overrideMode || downloaderSearchMode;
+    if (!q) {
+      showStatus('Enter an artist or song name to search', 'warning');
+      return;
+    }
+    setIsSearchingScraper(true);
+    setDownloaderError('');
+    try {
+      const res = await fetch(`${API_BASE}/downloader/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: q,
+          provider: 'all',
+          search_mode: mode,
+          limit: 50,
+          include_remixes: includeRemixes,
+          output_dir: downloadOutputDir || scanPath || undefined,
+          check_library: checkLibraryExists,
+          library_dir: checkLibraryExists ? (libraryCheckDir || scanPath || undefined) : undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        const list = data.results || [];
+        setDownloaderResults(list);
+        setDownloaderTotal(list.length);
+        setDownloaderExistingCount(data.existing_count || 0);
+        setDownloaderNewCount(data.new_count ?? list.filter(x => !x.already_exists).length);
+        setResolvedArtistInfo(data.resolved_artist || null);
+        if (list.length === 0) {
+          showStatus(`No songs found for "${q}"`, 'info');
+        } else {
+          showStatus(`Found ${data.new_count ?? list.length} new song(s)`, 'success');
+        }
+      } else {
+        const msg = data.detail || 'Search failed';
+        setDownloaderError(msg);
+        showStatus(msg, 'error');
+      }
+    } catch (err) {
+      console.error('Downloader search failed:', err);
+      setDownloaderError('Could not connect to backend scraper API');
+      showStatus('Could not connect to backend scraper API', 'error');
+    } finally {
+      setIsSearchingScraper(false);
+    }
+  };
+
+  const handleDownloadScrapedTrack = async (track) => {
+    const chosenUrl = track.best_url;
+    if (!chosenUrl) return;
+    const targetDir = (downloadOutputDir || scanPath || '').trim();
+    setDownloadStates(prev => ({ ...prev, [track.id]: { status: 'downloading' } }));
+    try {
+      const res = await fetch(`${API_BASE}/downloader/download`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: chosenUrl,
+          artist: track.artist,
+          title: track.title,
+          output_dir: targetDir || undefined,
+          cover_url: track.cover_url || undefined,
+          clean_tags: cleanDownloadedTags,
+          referer: track.page_url || 'https://melonmusic.ir/',
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setDownloadStates(prev => ({
+          ...prev,
+          [track.id]: {
+            status: 'done',
+            fileName: data.file_name,
+            bitrate: data.bitrate_kbps,
+            sizeMb: (data.size_bytes / (1024 * 1024)).toFixed(2),
+          },
+        }));
+        setDownloaderResults(prev =>
+          prev.map(item =>
+            item.id === track.id
+              ? { ...item, already_exists: true, already_downloaded: true, existing_path: data.file_path, existing_source: 'download_folder' }
+              : item
+          )
+        );
+        showStatus(`Downloaded: ${data.file_name} (${data.bitrate_kbps} kbps)`, 'success');
+        if (scanPath && targetDir && scanPath.trim().toLowerCase() === targetDir.toLowerCase()) {
+          performScan(scanPath);
+        }
+      } else {
+        const msg = data.detail || 'Download failed';
+        setDownloadStates(prev => ({ ...prev, [track.id]: { status: 'error', error: msg } }));
+        showStatus(msg, 'error');
+      }
+    } catch (err) {
+      console.error('Download failed:', err);
+      setDownloadStates(prev => ({ ...prev, [track.id]: { status: 'error', error: 'Network error' } }));
+      showStatus('Download failed due to network error', 'error');
+    }
+  };
 
   // Gemini State
   // Pipeline Settings
@@ -196,11 +566,9 @@ export default function App() {
   const PIPELINE_PRESETS = [
     {
       id: 'free',
-      name: '🆓 Free Tier',
+      name: 'Free Tier',
       badge: 'No API Required',
-      desc: 'Zero setup. Uses only open, keyless APIs. Best for trying the app.',
-      color: '#6b7280',
-      glowColor: 'rgba(107,114,128,0.25)',
+      desc: 'Zero setup. Uses only open, keyless APIs.',
       recommended: false,
       steps: [
         { id: 'acoustid',        enabled: true  },
@@ -220,11 +588,9 @@ export default function App() {
     },
     {
       id: 'personal',
-      name: '🔑 Personal API',
+      name: 'Personal API',
       badge: 'Recommended',
-      desc: 'Great results with free API keys. Gemini AI referee resolves conflicts.',
-      color: '#7c3aed',
-      glowColor: 'rgba(124,58,237,0.25)',
+      desc: 'Free API keys with Gemini AI conflict resolution.',
       recommended: true,
       steps: [
         { id: 'acoustid',        enabled: true  },
@@ -244,11 +610,9 @@ export default function App() {
     },
     {
       id: 'fullstack',
-      name: '🚀 Full Stack',
+      name: 'Full Stack',
       badge: 'Best Results',
-      desc: 'All APIs enabled. BPM, Key, Spotify art, Gemini final aggregator.',
-      color: '#059669',
-      glowColor: 'rgba(5,150,105,0.25)',
+      desc: 'All providers enabled, including BPM, key, and Spotify artwork.',
       recommended: false,
       steps: [
         { id: 'acoustid',        enabled: true },
@@ -538,14 +902,18 @@ export default function App() {
   const stripLinksAndDomains = (text = '') => {
     if (!text) return '';
     let cleaned = String(text)
-      .replace(/(?:https?|ftp):\/\/\S+/gi, '')
-      .replace(/\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#]\S*)?/gi, '')
+      .replace(/(?:https?|ftp):\/\/[^\s<>"')\]}]+/gi, '')
+      .replace(/(?<![a-z0-9])www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#][^\s<>"')\]}]*)?/gi, '')
+      .replace(/(?<![a-z0-9._%+-])[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+(?![a-z0-9])/gi, '')
       .replace(
-        /(?:^|(?<=[\s([{_\-,/]))(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|ir|net|org|co|io|info|biz|me|tv|fm|cc|xyz|site|online|music|mp3|app|gg|uk|de|fr|ru|in|ca|au|us|eu|pro|club|fun|vip|top|link|ly|be)(?:\.[a-z]{2,3})?(?:[/?#]\S*)?(?=$|[\s)\]}|_\-,/.])/gi,
+        /(?<![a-z0-9@])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|ir|net|org|co|io|info|biz|me|tv|fm|cc|xyz|site|online|music|app|gg|uk|de|fr|ru|in|ca|au|us|eu|pro|club|fun|vip|top|link|ly|be|to|sh|ws|pw|tk|ml|ga|cf|gq|su|ua|pl|nl|se|no|fi|es|it|br|jp|kr|cn|tr|pk|af|ae|az|am|ge|live|stream|download|audio|songs|media|world|today|store|shop|tech|dev|ai|page|click|mobi|asia|name|bz|cx|la|im|nu|ch|at|dk|cz|gr|hu|ro|bg|rs|hr|si|sk|lt|lv|ee|ie|pt|mx|ar|cl|pe|nz|za|id|my|sg|th|vn|ph|eg|sa|il|edu|gov|one|best|icu|cfd|sbs|cyou|buzz|rest|bar|lol|wtf|art|band|dj|radio|sound|hits)(?:\.[a-z]{2,3})?(?:[/?#][^\s<>"')\]}]*)?(?![a-z0-9])/gi,
         ''
-      );
-    cleaned = cleaned.replace(/\(\s*\)|\[\s*\]|\{\s*\}/g, '');
-    cleaned = cleaned.replace(/\s*[-|_•·]{2,}\s*/g, ' - ').replace(/\s{2,}/g, ' ').replace(/^[\s\-|_•·,]+|[\s\-|_•·,]+$/g, '');
+      )
+      .replace(/(?:^|(?<=[\s([{_\-,/:«»]))@[a-z0-9_]{3,}(?=$|[\s)\]}|_\-,/.:«»])/gi, '');
+    for (let i = 0; i < 3; i++) {
+      cleaned = cleaned.replace(/\(\s*\)|\[\s*\]|\{\s*\}|«\s*»/g, '');
+    }
+    cleaned = cleaned.replace(/\s*[-|_•·—–]{2,}\s*/g, ' - ').replace(/\s{2,}/g, ' ').replace(/^[\s\-|_•·—–,:;]+|[\s\-|_•·—–,:;]+$/g, '');
     return cleaned.trim();
   };
 
@@ -668,6 +1036,10 @@ export default function App() {
 
   const runBatchAutoMatch = async () => {
     if (selectedOrganizerFiles.length === 0) return;
+    if (!anyFixSelected) {
+      showStatus('Select at least one option (Metadata, Cover Photo, or Lyrics) to check.', 'warning');
+      return;
+    }
     batchPausedRef.current = false;
     batchStoppedRef.current = false;
     setIsBatchPaused(false);
@@ -699,7 +1071,12 @@ export default function App() {
           body: JSON.stringify({ 
             file_path: filePath, 
             pipeline: pipelineOrder.filter(s => s.enabled).map(s => s.id), 
-            use_gemini_final: useGeminiFinal 
+            use_gemini_final: useGeminiFinal,
+            resolver_mode: resolverMode,
+            fallback_to_pipeline: true,
+            fix_metadata: fixOptions.metadata,
+            fix_cover: fixOptions.cover,
+            fix_lyrics: fixOptions.lyrics
           })
         });
         const data = await res.json().catch(() => ({}));
@@ -738,6 +1115,118 @@ export default function App() {
           : 'Could not identify any of the selected tracks',
         matchedCount > 0 ? 'success' : 'warning'
       );
+    }
+  };
+
+  const runBatchResolveAndEmbed = async () => {
+    if (selectedOrganizerFiles.length === 0) return;
+    if (!anyFixSelected) {
+      showStatus('Select at least one option (Metadata, Cover Photo, or Lyrics) to fix.', 'warning');
+      return;
+    }
+
+    // Release active playback handle if any selected file is currently playing
+    if (playingFile && selectedOrganizerFiles.includes(playingFile.file_path)) {
+      stopAudioPlayer();
+    }
+
+    batchPausedRef.current = false;
+    batchStoppedRef.current = false;
+    setIsBatchPaused(false);
+    setBatchState('saving');
+    setBatchProgress({
+      current: 0,
+      total: selectedOrganizerFiles.length,
+      text: 'Resolving official metadata & embedding...'
+    });
+
+    let count = 0;
+    let embeddedCount = 0;
+    let skippedCount = 0;
+    const succeededPaths = [];
+
+    for (const filePath of selectedOrganizerFiles) {
+      await waitIfPaused();
+      if (batchStoppedRef.current) break;
+
+      count++;
+      const shortName = filePath.split(/[/\\]/).pop() || filePath;
+      setBatchProgress(prev => ({
+        ...prev,
+        current: count,
+        text: `Resolving & embedding (${count}/${selectedOrganizerFiles.length}): ${shortName}`
+      }));
+
+      const controller = new AbortController();
+      batchAbortControllerRef.current = controller;
+
+      try {
+        const res = await fetch(`${API_BASE}/resolve-and-embed`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            file_paths: [filePath],
+            resolver_mode: resolverMode,
+            fallback_to_pipeline: true,
+            min_confidence: 55.0,
+            organize: organizeEnabled,
+            organize_pattern: organizePattern || '{artist} - {title}',
+            output_directory: customOutDir || null,
+            pipeline: pipelineOrder.filter(s => s.enabled).map(s => s.id),
+            use_gemini_final: useGeminiFinal,
+            fix_metadata: fixOptions.metadata,
+            fix_cover: fixOptions.cover,
+            fix_lyrics: fixOptions.lyrics
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.embedded > 0) {
+          embeddedCount++;
+          const r0 = (data.results && data.results[0]) || {};
+          succeededPaths.push(filePath);
+          markFileModified(r0.saved_path || filePath, filePath);
+        } else {
+          skippedCount++;
+        }
+      } catch (err) {
+        if (err.name === 'AbortError') break;
+        skippedCount++;
+      } finally {
+        if (batchAbortControllerRef.current === controller) {
+          batchAbortControllerRef.current = null;
+        }
+      }
+
+      if (batchStoppedRef.current) break;
+    }
+
+    const wasStopped = batchStoppedRef.current;
+    batchPausedRef.current = false;
+    batchStoppedRef.current = false;
+    setIsBatchPaused(false);
+    setBatchState('idle');
+
+    if (succeededPaths.length > 0) {
+      setSelectedOrganizerFiles(prev => prev.filter(p => !succeededPaths.includes(p)));
+      setBatchMatches(prev => {
+        const next = { ...prev };
+        succeededPaths.forEach(p => delete next[p]);
+        return next;
+      });
+      await performScan(scanPath);
+    }
+
+    if (wasStopped) {
+      showStatus(`Stopped: embedded official metadata into ${embeddedCount} track(s)`, 'warning');
+    } else if (embeddedCount > 0) {
+      showStatus(
+        `Embedded official metadata into ${embeddedCount} of ${selectedOrganizerFiles.length} track(s)` +
+        (skippedCount > 0 ? ` (${skippedCount} skipped)` : ''),
+        'success'
+      );
+    } else {
+      showStatus('No tracks met the confidence threshold for auto-embedding. Try previewing individually.', 'warning');
     }
   };
 
@@ -864,6 +1353,12 @@ export default function App() {
     }
 
     if (succeededFiles.length > 0) {
+      if (selectedFile && succeededFiles.includes(selectedFile.file_path)) {
+        setSelectedFile(null);
+        setEditedMeta(null);
+        setEditedFileStem('');
+        setShowDiffModal(false);
+      }
       performScan(scanPath);
     }
   };
@@ -883,6 +1378,29 @@ export default function App() {
       setTimeout(() => {
         setStatusMessage(prev => prev.text === text ? { type: '', text: '' } : prev);
       }, timeout);
+    }
+  };
+
+  const browseForFolder = async (initialDir, title, onSelect) => {
+    setIsBrowsingFolder(true);
+    try {
+      const res = await fetch(`${API_BASE}/browse-folder`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ initial_dir: initialDir || null, title })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        if (data.path && !data.cancelled) {
+          onSelect(data.path);
+        }
+      } else {
+        showStatus(data.detail || 'Could not open folder browser', 'error');
+      }
+    } catch (err) {
+      showStatus('Failed to open folder browser', 'error');
+    } finally {
+      setIsBrowsingFolder(false);
     }
   };
 
@@ -935,6 +1453,11 @@ export default function App() {
           use_gemini_final: useGeminiFinal,
           metadata_hints: metaSnapshot,
           skip_acoustid: true,
+          resolver_mode: resolverMode,
+          fallback_to_pipeline: true,
+          fix_metadata: fixOptions.metadata,
+          fix_cover: fixOptions.cover,
+          fix_lyrics: fixOptions.lyrics,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -983,11 +1506,57 @@ export default function App() {
   // Direct File Deletion & Duplicate Detection State
   const [deleteConfirmState, setDeleteConfirmState] = useState({ open: false, files: [], title: '', message: '' });
   const [isDeleting, setIsDeleting] = useState(false);
+  const [isCleaningLinks, setIsCleaningLinks] = useState(false);
   const [duplicateGroups, setDuplicateGroups] = useState([]);
   const [duplicateCount, setDuplicateCount] = useState(0);
   const [isCheckingDuplicates, setIsCheckingDuplicates] = useState(false);
   const [showDuplicateModal, setShowDuplicateModal] = useState(false);
   const [selectedDuplicatesToRemove, setSelectedDuplicatesToRemove] = useState([]);
+
+  const cleanLinksFromFiles = async (filePaths) => {
+    if (!filePaths || filePaths.length === 0) return;
+    if (playingFile && filePaths.includes(playingFile.file_path)) {
+      stopAudioPlayer();
+    }
+    setIsCleaningLinks(true);
+    showStatus(`Purging links & domains from ${filePaths.length} track(s)...`, 'info', 0);
+    try {
+      const res = await fetch(`${API_BASE}/clean-links`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_paths: filePaths, clean_filenames: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        const cleanedResults = (data.results || []).filter(r => r.success && (r.cleaned_fields?.length > 0 || r.moved));
+        cleanedResults.forEach(r => markFileModified(r.saved_path || r.original_path, r.original_path));
+        if (selectedFile && cleanedResults.some(r => r.original_path === selectedFile.file_path)) {
+          setSelectedFile(null);
+          setEditedMeta(null);
+          setEditedFileStem('');
+          setShowDiffModal(false);
+        }
+        if (data.cleaned > 0) {
+          showStatus(
+            `Purged links/domains from ${data.cleaned} track(s)${data.failed ? ` (${data.failed} failed)` : ''}!`,
+            data.failed ? 'warning' : 'success'
+          );
+          performScan(scanPath);
+        } else if (data.failed > 0) {
+          showStatus(`Link cleanup failed for ${data.failed} track(s)`, 'error');
+        } else {
+          showStatus('No links or domains found in the selected track(s).', 'info');
+        }
+      } else {
+        showStatus(data.detail || 'Failed to clean links from tracks', 'error');
+      }
+    } catch (err) {
+      console.error('Clean links failed:', err);
+      showStatus('Failed to connect to backend API', 'error');
+    } finally {
+      setIsCleaningLinks(false);
+    }
+  };
 
   const checkForDuplicates = async (fileList = files, openModal = true) => {
     if (!fileList || fileList.length < 2) {
@@ -1119,13 +1688,22 @@ export default function App() {
   };
 
   const autoIdentify = async (file, forceQuery = null) => {
+    if (!anyFixSelected) {
+      showStatus('Select at least one option (Metadata, Cover Photo, or Lyrics) to check.', 'warning');
+      return;
+    }
     setIsIdentifying(true);
     showStatus(`Identifying track: ${file.file_name}...`, 'info', 0);
     try {
       const payload = { 
         file_path: file.file_path,
         pipeline: pipelineOrder.filter(s => s.enabled).map(s => s.id),
-        use_gemini_final: useGeminiFinal
+        use_gemini_final: useGeminiFinal,
+        resolver_mode: resolverMode,
+        fallback_to_pipeline: true,
+        fix_metadata: fixOptions.metadata,
+        fix_cover: fixOptions.cover,
+        fix_lyrics: fixOptions.lyrics
       };
       if (forceQuery) {
         payload.query = forceQuery;
@@ -1139,10 +1717,7 @@ export default function App() {
       const data = await res.json();
       
       if (res.ok && data.success) {
-        setSelectedFile(file);
-        setOriginalMeta({ ...file.tags });
-        setProposedMeta(data.metadata);
-        setShowDiffModal(true);
+        openDiffPanel(file, { ...file.tags }, data.metadata);
         showStatus('Track identified. Review changes before saving.', 'success');
       } else {
         showStatus(data.detail || 'Could not identify track', 'error');
@@ -1154,7 +1729,31 @@ export default function App() {
     }
   };
 
-  const saveTags = async (metadata, coverUrl = null, doOrganize = null, patternOverride = null) => {
+  const geminiIdentify = async (file) => {
+    if (!file) return;
+    setIsIdentifying(true);
+    showStatus(`Asking Gemini AI to identify: ${file.file_name}...`, 'info', 0);
+    try {
+      const res = await fetch(`${API_BASE}/gemini-extract`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_path: file.file_path })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.metadata) {
+        openDiffPanel(file, { ...file.tags }, data.metadata);
+        showStatus('Gemini identified track metadata. Review changes before saving.', 'success');
+      } else {
+        showStatus(data.detail || 'Gemini could not identify track', 'error');
+      }
+    } catch (err) {
+      showStatus('Connection to API failed', 'error');
+    } finally {
+      setIsIdentifying(false);
+    }
+  };
+
+  const saveTags = async (metadata, coverUrl = undefined, doOrganize = null, patternOverride = null) => {
     cancelPendingAutoCheck();
     // Release active audio handle if saving/moving the currently playing track
     if (playingFile && selectedFile && playingFile.file_path === selectedFile.file_path) {
@@ -1163,10 +1762,11 @@ export default function App() {
     setIsSaving(true);
     showStatus('Writing tags and saving...', 'info', 0);
     try {
+      const resolvedCoverUrl = coverUrl !== undefined ? coverUrl : (metadata.cover_url || null);
       const payload = {
         file_path: selectedFile.file_path,
         metadata: metadata,
-        cover_url: coverUrl || metadata.cover_url || null,
+        cover_url: resolvedCoverUrl,
         organize: doOrganize !== null ? doOrganize : organizeEnabled,
         organize_pattern: patternOverride || organizePattern || "{artist} - {title}",
         output_directory: customOutDir || null
@@ -1217,27 +1817,223 @@ export default function App() {
     }
   };
 
-  // Synced Lyrics Helper
+  // Synced Lyrics Helpers (parser, timestamp shifter, plain converter, finder & tap-to-sync)
+  const formatLrcTimestamp = (seconds) => {
+    const clamped = Math.max(0, Number(seconds) || 0);
+    const totalCs = Math.round(clamped * 100);
+    const mins = Math.floor(totalCs / 6000);
+    const secs = Math.floor((totalCs % 6000) / 100);
+    const cs = totalCs % 100;
+    return `[${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}.${cs.toString().padStart(2, '0')}]`;
+  };
+
   const parseLrcText = (lrcText) => {
     if (!lrcText) return [];
     const lines = lrcText.split('\n');
     const syncPoints = [];
-    const pattern = /\[(\d+):(\d+)\.(\d+)\](.*)/;
+    const pattern = /\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\](.*)/;
     
     for (let line of lines) {
       const match = pattern.exec(line.trim());
       if (match) {
-        const mins = parseInt(match[1]);
-        const secs = parseInt(match[2]);
-        const cs = parseInt(match[3]);
+        const mins = parseInt(match[1], 10);
+        const secs = parseInt(match[2], 10);
+        const frac = match[3] || '00';
+        const ms = parseInt(frac.padEnd(3, '0').slice(0, 3), 10);
+        const totalSec = mins * 60 + secs + ms / 1000;
+        const cs = Math.floor(ms / 10);
         const text = match[4].trim();
         syncPoints.push({
           time: `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}.${cs.toString().padStart(2, '0')}`,
+          seconds: totalSec,
           text
         });
       }
     }
+    syncPoints.sort((a, b) => a.seconds - b.seconds);
     return syncPoints;
+  };
+
+  const shiftLrcLocally = (offsetMs) => {
+    const current = editedMeta?.synced_lyrics || '';
+    if (!current.trim()) return;
+    const tagRe = /\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+    const shifted = current.split('\n').map(line =>
+      line.replace(tagRe, (_m, mStr, sStr, fStr) => {
+        const ms = fStr ? parseInt(fStr.padEnd(3, '0').slice(0, 3), 10) : 0;
+        const nextMs = Math.max(0, (parseInt(mStr, 10) * 60 + parseInt(sStr, 10)) * 1000 + ms + offsetMs);
+        return formatLrcTimestamp(nextMs / 1000);
+      })
+    ).join('\n');
+    handleFieldChange('synced_lyrics', shifted);
+    showStatus(`Shifted synced lyrics by ${offsetMs > 0 ? '+' : ''}${(offsetMs / 1000).toFixed(2)}s`, 'info', 2000);
+  };
+
+  const copySyncedToPlain = () => {
+    const current = editedMeta?.synced_lyrics || '';
+    if (!current.trim()) return;
+    const plain = current
+      .split('\n')
+      .filter(l => !/^\[(ar|ti|al|by|offset|length|re|ve):/i.test(l.trim()))
+      .map(l => l.replace(/\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g, '').trim())
+      .filter(Boolean)
+      .join('\n');
+    handleFieldChange('lyrics', plain);
+    showStatus('Extracted plain lyrics from synced LRC.', 'success', 2500);
+  };
+
+  const handleFindLyrics = async (customQuery = '') => {
+    if (!selectedFile) return;
+    setIsSearchingLyrics(true);
+    try {
+      const res = await fetch(`${API_BASE}/lyrics/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_path: selectedFile.file_path,
+          title: editedMeta?.title || selectedFile.tags?.title || '',
+          artist: editedMeta?.artist || selectedFile.tags?.artist || '',
+          album: editedMeta?.album || selectedFile.tags?.album || '',
+          query: customQuery.trim(),
+          limit: 8
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        const list = data.candidates || [];
+        setLyricsCandidates(list);
+        if (list.length === 0) {
+          showStatus('No lyrics found. Try refining the lyrics search query.', 'warning');
+        } else {
+          const syncedCount = list.filter(c => c.has_synced).length;
+          showStatus(`Found ${list.length} lyrics match(es)${syncedCount > 0 ? ` (${syncedCount} synced LRC)` : ''}.`, 'success');
+        }
+      } else {
+        showStatus(data.detail || 'Lyrics search failed', 'error');
+      }
+    } catch {
+      showStatus('Failed to connect to lyrics search API', 'error');
+    } finally {
+      setIsSearchingLyrics(false);
+    }
+  };
+
+  const applyLyricsCandidate = (cand) => {
+    if (cand.plain_lyrics) {
+      handleFieldChange('lyrics', cand.plain_lyrics);
+    }
+    if (cand.synced_lyrics) {
+      handleFieldChange('synced_lyrics', cand.synced_lyrics);
+      setLyricsTab('synced');
+    } else {
+      setLyricsTab('plain');
+    }
+    setLyricsCandidates([]);
+    showStatus(
+      `Applied ${cand.has_synced ? 'synced LRC' : 'plain'} lyrics from ${cand.source}. Click Save Changes to embed.`,
+      'success'
+    );
+  };
+
+  const handleExportLrcFile = async () => {
+    if (!selectedFile || !editedMeta?.synced_lyrics?.trim()) {
+      showStatus('No synced lyrics available to export.', 'warning');
+      return;
+    }
+    setIsExportingLrc(true);
+    try {
+      const res = await fetch(`${API_BASE}/lyrics/export-lrc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_path: selectedFile.file_path,
+          synced_lyrics: editedMeta.synced_lyrics
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        showStatus(`Exported .lrc sidecar: ${data.lrc_path.split(/[/\\]/).pop()}`, 'success');
+      } else {
+        showStatus(data.detail || 'Failed to export .lrc file', 'error');
+      }
+    } catch {
+      showStatus('Failed to export .lrc file', 'error');
+    } finally {
+      setIsExportingLrc(false);
+    }
+  };
+
+  const seekToLyricLine = async (seconds) => {
+    if (!selectedFile) return;
+    const isThisTrack = playingFile?.file_path === selectedFile.file_path;
+    if (!isThisTrack) {
+      await playTrack(selectedFile);
+      setTimeout(() => commitSeek(seconds), 250);
+    } else {
+      commitSeek(seconds);
+      if (!isPlaying && audioRef.current) {
+        audioRef.current.play().catch(() => {});
+      }
+    }
+  };
+
+  const initSyncStudioFromPlain = () => {
+    const sourceText = (editedMeta?.lyrics || '').trim() ||
+      (editedMeta?.synced_lyrics || '')
+        .split('\n')
+        .map(l => l.replace(/\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g, '').trim())
+        .filter(Boolean)
+        .join('\n');
+    const lines = sourceText.split('\n').map(l => l.trim()).filter(Boolean);
+    setSyncStudioLines(lines);
+    setSyncStudioTimestamps({});
+    setSyncStudioIndex(0);
+  };
+
+  const openSyncStudioTab = () => {
+    setLyricsTab('studio');
+    if (syncStudioLines.length === 0) {
+      initSyncStudioFromPlain();
+    }
+  };
+
+  const stampCurrentStudioLine = async () => {
+    if (!selectedFile || syncStudioIndex >= syncStudioLines.length) return;
+    const isThisTrack = playingFile?.file_path === selectedFile.file_path;
+    if (!isThisTrack) {
+      await playTrack(selectedFile);
+    }
+    const nowSec = audioRef.current ? audioRef.current.currentTime : audioCurrentTime;
+    setSyncStudioTimestamps(prev => ({ ...prev, [syncStudioIndex]: nowSec }));
+    setSyncStudioIndex(prev => Math.min(prev + 1, syncStudioLines.length));
+  };
+
+  const undoStudioStamp = () => {
+    if (syncStudioIndex <= 0) return;
+    const prevIdx = syncStudioIndex - 1;
+    setSyncStudioIndex(prevIdx);
+    setSyncStudioTimestamps(prev => {
+      const next = { ...prev };
+      delete next[prevIdx];
+      return next;
+    });
+  };
+
+  const applySyncStudioToLrc = () => {
+    const stampedEntries = syncStudioLines
+      .map((line, idx) => ({ line, sec: syncStudioTimestamps[idx] }))
+      .filter(item => item.sec !== undefined);
+    if (stampedEntries.length === 0) {
+      showStatus('Stamp at least one line before applying.', 'warning');
+      return;
+    }
+    const lrc = stampedEntries.map(item => `${formatLrcTimestamp(item.sec)}${item.line}`).join('\n');
+    handleFieldChange('synced_lyrics', lrc);
+    if (!editedMeta?.lyrics?.trim()) {
+      handleFieldChange('lyrics', syncStudioLines.join('\n'));
+    }
+    setLyricsTab('synced');
+    showStatus(`Generated synced LRC (${stampedEntries.length} lines). Click Save Changes to embed.`, 'success');
   };
 
   // Format Converters
@@ -1247,6 +2043,14 @@ export default function App() {
         ? prev.filter(f => f !== filePath)
         : [...prev, filePath]
     );
+  };
+
+  const handleToggleTranscodeSelectAll = () => {
+    if (files.length > 0 && selectedTranscodeFiles.length === files.length) {
+      setSelectedTranscodeFiles([]);
+    } else {
+      setSelectedTranscodeFiles(files.map(f => f.file_path));
+    }
   };
 
   const handleTranscodeBatch = async () => {
@@ -1290,9 +2094,9 @@ export default function App() {
   return (
     <div className="app-container">
       {/* HEADER BAR */}
-      <header className="header">
+      <header className="header glassify">
         <div className="logo">
-          AION <span className="logo-sub">TRACK ARCHIVE ORGANIZER</span>
+          Aion <span className="logo-sub">Track Organizer</span>
         </div>
         
         <nav className="nav-tabs">
@@ -1301,6 +2105,18 @@ export default function App() {
             onClick={() => setActiveTab('organizer')}
           >
             <Music size={16} /> Organizer
+          </button>
+          <button 
+            className={`nav-tab ${activeTab === 'player' ? 'active' : ''}`}
+            onClick={() => setActiveTab('player')}
+          >
+            <Headphones size={16} /> Player
+          </button>
+          <button 
+            className={`nav-tab ${activeTab === 'downloader' ? 'active' : ''}`}
+            onClick={() => setActiveTab('downloader')}
+          >
+            <Download size={16} /> Downloader
           </button>
           <button 
             className={`nav-tab ${activeTab === 'transcoder' ? 'active' : ''}`}
@@ -1325,13 +2141,30 @@ export default function App() {
               {statusMessage.text}
             </div>
           )}
+          <button
+            type="button"
+            className="btn-xs"
+            onClick={async () => {
+              if (!window.confirm('Stop the Aion Track Organizer background server?')) return;
+              try {
+                await fetch(`${API_BASE}/shutdown`, { method: 'POST' });
+                showStatus('Server stopped. You can close this browser tab.', 'info', 0);
+              } catch {
+                showStatus('Server stopped.', 'info', 0);
+              }
+            }}
+            title="Quit Aion Track Organizer background server"
+          >
+            <Power size={13} /> Quit
+          </button>
         </div>
       </header>
 
       {/* WORKSPACE AREA */}
       <main className="main-workspace">
         
-        {/* LEFT PANEL - LIBRARY SCANNER & LIST */}
+        {/* LEFT PANEL - LIBRARY SCANNER & LIST (Hidden on Downloader full-page view) */}
+        {activeTab !== 'downloader' && activeTab !== 'player' && (
         <section className="left-panel">
           
           {/* Scanner Path Input */}
@@ -1343,7 +2176,21 @@ export default function App() {
               placeholder="Enter absolute directory path (e.g. C:\Users\Username\Downloads)"
               value={scanPath}
               onChange={(e) => setScanPath(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter' && scanPath.trim()) performScan(scanPath); }}
             />
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={isBrowsingFolder || isScanning}
+              onClick={() => browseForFolder(scanPath, 'Select Music Folder to Scan', (chosen) => {
+                setScanPath(chosen);
+                performScan(chosen);
+              })}
+              title="Browse for a folder on your computer"
+            >
+              <FolderOpen size={16} />
+              {isBrowsingFolder ? 'Opening...' : 'Browse'}
+            </button>
             <button 
               className="btn-primary"
               disabled={isScanning}
@@ -1354,71 +2201,46 @@ export default function App() {
             </button>
           </div>
 
-          {/* Active APIs Strip */}
-          {(() => {
-            const activeIds = [
-              ...pipelineOrder.filter(s => s.enabled).map(s => s.id),
-              ...(useGeminiFinal ? ['gemini_final_aggregator'] : [])
-            ];
-            const readyCount = activeIds.filter(id => {
-              const p = providerStatuses[id];
-              return !p || p.configured;
-            }).length;
-            return (
-              <div className="glass-panel active-apis-bar">
-                <div className="flex items-center gap-2 flex-shrink-0">
-                  <span className="text-xs font-semibold text-secondary">Active APIs</span>
-                  <span className="summary-chip">{activeIds.length} active · {readyCount} ready</span>
-                </div>
-                <div className="active-apis-pills">
-                  {activeIds.length === 0 ? (
-                    <span className="text-xs text-muted">No APIs enabled</span>
-                  ) : activeIds.map(id => {
-                    const p = providerStatuses[id];
-                    const label = id === 'gemini_final_aggregator'
-                      ? 'Gemini Final'
-                      : (PIPELINE_STEP_META[id]?.label.split(' ')[0] || id);
-                    const status = p?.status || 'ready';
-                    const pillClass = status === 'ready'
-                      ? 'api-pill-ready'
-                      : status === 'public_fallback'
-                      ? 'api-pill-public'
-                      : 'api-pill-missing';
-                    return (
-                      <span
-                        key={id}
-                        className={`api-pill ${pillClass}`}
-                        title={p ? `${p.name}: ${p.note}` : label}
-                      >
-                        <span className="api-pill-dot" />
-                        {label}
-                      </span>
-                    );
-                  })}
-                </div>
-                <button
-                  className="btn-xs flex-shrink-0"
-                  onClick={() => {
-                    setActiveTab('settings');
-                    setSettingsSubTab('pipeline');
-                  }}
-                >
-                  <Settings size={11} /> Configure
-                </button>
-              </div>
-            );
-          })()}
-
           {/* Batch Actions Panel */}
           {selectedOrganizerFiles.length > 0 && (
             <div className="glass-panel p-4 flex flex-col gap-2" style={{ borderLeft: '4px solid var(--accent-primary)', marginBottom: '0.5rem' }}>
-              <div className="flex justify-between items-center">
+              <div className="flex justify-between items-center flex-wrap gap-2">
                 <span className="text-sm font-semibold text-primary">
                   {selectedOrganizerFiles.length} track(s) selected
                 </span>
-                <div className="flex gap-2">
+                <div className="fix-options-row" role="group" aria-label="What to check and fix">
+                  <span className="text-xxs text-muted font-semibold">Check & Fix:</span>
+                  <label className="fix-option-checkbox">
+                    <input type="checkbox" checked={allFixSelected} onChange={() => toggleFixOption('all')} />
+                    <span>All</span>
+                  </label>
+                  <label className="fix-option-checkbox">
+                    <input type="checkbox" checked={fixOptions.metadata} onChange={() => toggleFixOption('metadata')} />
+                    <span>Metadata</span>
+                  </label>
+                  <label className="fix-option-checkbox">
+                    <input type="checkbox" checked={fixOptions.cover} onChange={() => toggleFixOption('cover')} />
+                    <span>Cover Photo</span>
+                  </label>
+                  <label className="fix-option-checkbox">
+                    <input type="checkbox" checked={fixOptions.lyrics} onChange={() => toggleFixOption('lyrics')} />
+                    <span>Lyrics</span>
+                  </label>
+                </div>
+              </div>
+              <div className="flex justify-end items-center">
+                <div className="flex gap-2 flex-wrap">
                   <button 
                     className="btn-primary text-xs" 
+                    style={{ padding: '0.4rem 0.8rem' }}
+                    disabled={batchState !== 'idle'}
+                    onClick={runBatchResolveAndEmbed}
+                    title="Search official websites for each selected track and embed matched tags & cover art directly"
+                  >
+                    <CheckCircle2 size={12} /> Resolve & Embed Selected
+                  </button>
+                  <button 
+                    className="btn-secondary text-xs" 
                     style={{ padding: '0.4rem 0.8rem' }}
                     disabled={batchState !== 'idle'}
                     onClick={runBatchAutoMatch}
@@ -1432,6 +2254,15 @@ export default function App() {
                     onClick={runBatchSave}
                   >
                     <Save size={12} /> Apply Matches
+                  </button>
+                  <button 
+                    className="btn-secondary text-xs" 
+                    style={{ padding: '0.4rem 0.8rem' }}
+                    disabled={batchState !== 'idle' || isCleaningLinks}
+                    onClick={() => cleanLinksFromFiles(selectedOrganizerFiles)}
+                    title="Strip all URLs, domain names, emails, and Telegram handles from every tag frame and filename"
+                  >
+                    <Link2 size={12} /> {isCleaningLinks ? 'Cleaning...' : 'Clean Links'}
                   </button>
                   <button 
                     className="btn-secondary text-xs" 
@@ -1489,7 +2320,7 @@ export default function App() {
                     <div
                       className={`batch-progress-fill ${isBatchPaused ? 'paused' : ''}`}
                       style={{
-                        width: `${batchProgress.total > 0 ? (batchProgress.current / batchProgress.total) * 100 : 0}%`
+                        transform: `scaleX(${batchProgress.total > 0 ? batchProgress.current / batchProgress.total : 0})`
                       }}
                     ></div>
                   </div>
@@ -1523,6 +2354,20 @@ export default function App() {
                     )}
                   </div>
                   <div className="flex items-center gap-2">
+                    {files.some(f => f.has_links) && (
+                      <button
+                        className="btn-xs"
+                        style={{ borderColor: 'rgba(245, 158, 11, 0.45)', color: '#fbbf24' }}
+                        onClick={() => cleanLinksFromFiles(files.filter(f => f.has_links).map(f => f.file_path))}
+                        disabled={isCleaningLinks || batchState !== 'idle'}
+                        title="Remove all links, domains, and URL frames from every track with detected links"
+                      >
+                        <Link2 size={11} />
+                        {isCleaningLinks
+                          ? 'Cleaning Links...'
+                          : `Clean All Links (${files.filter(f => f.has_links).length})`}
+                      </button>
+                    )}
                     <button
                       className="btn-xs"
                       onClick={() => checkForDuplicates(files, true)}
@@ -1562,6 +2407,8 @@ export default function App() {
                     key={file.file_path} 
                     className={`file-row ${selectedFile?.file_path === file.file_path ? 'selected' : ''} ${isThisPlaying ? 'playing' : ''}`}
                     onClick={() => handleSelectFile(file)}
+                    onDoubleClick={() => playTrack(file)}
+                    title="Click to inspect · Double-click to play in app"
                   >
                     <div onClick={(e) => e.stopPropagation()} style={{ display: 'flex', alignItems: 'center' }}>
                       <input 
@@ -1618,6 +2465,15 @@ export default function App() {
                         </span>
                       )}
 
+                      {file.has_links && (
+                        <span
+                          className="badge badge-dup-warning flex items-center gap-1"
+                          title={`Links/domains detected in: ${(file.link_fields || []).join(', ')}`}
+                        >
+                          <Link2 size={10} /> Links Found
+                        </span>
+                      )}
+
                       {file.tags.title ? (
                         <span className="badge badge-identified">Identified</span>
                       ) : (
@@ -1635,12 +2491,9 @@ export default function App() {
                       {batchMatches[file.file_path] ? (
                         <button 
                           className="btn-primary text-xs"
-                          style={{ padding: '0.25rem 0.5rem', background: 'linear-gradient(135deg, var(--accent-cyan), var(--accent-primary))', boxShadow: 'none' }}
+                          style={{ padding: '0.28rem 0.65rem' }}
                           onClick={() => {
-                            setOriginalMeta({ ...file.tags });
-                            setProposedMeta(batchMatches[file.file_path]);
-                            setSelectedFile(file);
-                            setShowDiffModal(true);
+                            openDiffPanel(file, { ...file.tags }, batchMatches[file.file_path]);
                           }}
                         >
                           Review
@@ -1674,14 +2527,15 @@ export default function App() {
             )}
           </div>
         </section>
+        )}
 
         {/* RIGHT PANEL - DETAIL EDITOR OR TAB CONTENT */}
-        <section className="right-panel glass-panel">
+        <section className={`right-panel glass-panel ${activeTab === 'downloader' || activeTab === 'player' ? 'full-page' : ''}`}>
           
           {activeTab === 'organizer' && (
             showDiffModal && proposedMeta ? (
               /* === INLINE DIFF / VERIFY PANEL — replaces editor when auto-match completes === */
-              <div className="diff-inline-panel">
+              <div className="diff-inline-panel" key={selectedFile?.file_path || 'diff'}>
                 <div className="details-header" style={{ marginBottom: '0.75rem' }}>
                   <div className="flex flex-col min-w-0">
                     <span>Verify Proposed Metadata</span>
@@ -1690,16 +2544,49 @@ export default function App() {
                   <span className="text-muted text-xs">{selectedFile?.format}</span>
                 </div>
                 {proposedMeta.sources_used && proposedMeta.sources_used.length > 0 && (
-                  <div className="flex flex-wrap gap-1 mb-2">
-                    <span className="text-xxs text-muted flex items-center mr-1">Tiers:</span>
+                  <div className="flex flex-wrap items-center gap-1 mb-2">
+                    {proposedMeta.confidence !== undefined && proposedMeta.confidence !== null && (
+                      <span
+                        className="badge"
+                        style={{
+                          fontSize: '0.68rem',
+                          padding: '0.15rem 0.45rem',
+                          background: proposedMeta.confidence >= 80 ? 'rgba(16, 185, 129, 0.16)' : 'rgba(245, 158, 11, 0.16)',
+                          color: proposedMeta.confidence >= 80 ? 'var(--accent-success)' : '#f59e0b',
+                          border: '1px solid currentColor',
+                          fontWeight: 600,
+                        }}
+                      >
+                        {Math.round(proposedMeta.confidence)}% match
+                      </span>
+                    )}
+                    <span className="text-xxs text-muted flex items-center mr-1">Sources:</span>
                     {proposedMeta.sources_used.map((src, i) => (
                       <span key={i} className="badge badge-identified" style={{ fontSize: '0.65rem', padding: '0.15rem 0.4rem' }}>
                         ✓ {src}
                       </span>
                     ))}
+                    {proposedMeta.official_url && (
+                      <a
+                        href={proposedMeta.official_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-xxs flex items-center gap-1"
+                        style={{ color: 'var(--accent-cyan)', marginLeft: '0.25rem', textDecoration: 'underline' }}
+                        title="Open matched official page"
+                      >
+                        <ExternalLink size={11} /> Official Page
+                      </a>
+                    )}
                   </div>
                 )}
-                <p className="text-xs text-secondary mb-3">Harmonized across multiple metadata sources. Select which fields to apply.</p>
+                {proposedMeta.match_reasons && proposedMeta.match_reasons.length > 0 ? (
+                  <p className="text-xs text-secondary mb-3">
+                    {proposedMeta.match_reasons.join(' · ')}
+                  </p>
+                ) : (
+                  <p className="text-xs text-secondary mb-3">Harmonized across official metadata sources. Select which fields to apply.</p>
+                )}
 
                 <div className="diff-grid">
                   {/* Cover Art */}
@@ -1711,7 +2598,11 @@ export default function App() {
                         <img src={proposedMeta.cover_url} alt="Proposed Cover" style={{ width: '40px', height: '40px', borderRadius: '4px', objectFit: 'cover' }} />
                         High-Res Link Found
                       </span>
-                      <input type="checkbox" defaultChecked id="diff-check-cover_url" />
+                      <input
+                        type="checkbox"
+                        checked={Boolean(diffSelections.cover_url)}
+                        onChange={(e) => setDiffSelections(prev => ({ ...prev, cover_url: e.target.checked }))}
+                      />
                     </div>
                   )}
                   {[
@@ -1731,39 +2622,52 @@ export default function App() {
                     const oldValStr = oldValRaw !== undefined && oldValRaw !== null && oldValRaw !== '' ? String(oldValRaw) : '';
                     const newValStr = newValRaw !== undefined && newValRaw !== null && newValRaw !== '' ? String(newValRaw) : '';
                     const hasChange = oldValStr !== newValStr;
-                    const shouldCheck = hasChange && newValStr !== '';
                     return (
                       <div key={field.key} className="diff-row" style={!hasChange ? { opacity: 0.5 } : {}}>
                         <label>{field.label}</label>
                         <span className="diff-value-old">{oldValStr || '<empty>'}</span>
                         <span className="diff-value-new">{newValStr || '<empty>'}</span>
-                        <input type="checkbox" defaultChecked={shouldCheck} id={`diff-check-${field.key}`} />
+                        <input
+                          type="checkbox"
+                          checked={Boolean(diffSelections[field.key])}
+                          onChange={(e) => setDiffSelections(prev => ({ ...prev, [field.key]: e.target.checked }))}
+                        />
                       </div>
                     );
                   })}
-                  {proposedMeta.lyrics && (
+                  {(proposedMeta.lyrics || proposedMeta.synced_lyrics) && (
                     <div className="diff-row">
                       <label>Lyrics</label>
-                      <span className="diff-value-old">{originalMeta?.lyrics ? 'Lyrics present' : '<empty>'}</span>
+                      <span className="diff-value-old">{originalMeta?.lyrics || originalMeta?.synced_lyrics ? 'Lyrics present' : '<empty>'}</span>
                       <span className="diff-value-new">{proposedMeta.synced_lyrics ? 'Synced LRC found' : 'Plain Text found'}</span>
-                      <input type="checkbox" defaultChecked id="diff-check-lyrics" />
+                      <input
+                        type="checkbox"
+                        checked={Boolean(diffSelections.lyrics)}
+                        onChange={(e) => setDiffSelections(prev => ({ ...prev, lyrics: e.target.checked }))}
+                      />
                     </div>
                   )}
-                  <div className="diff-row" style={{ background: 'rgba(91, 95, 199, 0.12)', borderRadius: '6px' }}>
+                  <div className="diff-row" style={{ background: 'var(--color-accent-soft)', borderColor: 'var(--color-accent-border)' }}>
                     <label style={{ color: 'var(--accent-cyan)', fontWeight: 600 }}>Rename File</label>
                     <span className="diff-value-old" style={{ fontSize: '0.8rem' }}>{selectedFile?.file_name}</span>
                     <span className="diff-value-new" style={{ color: 'var(--accent-success)', fontWeight: 600, fontSize: '0.8rem' }}>
                       {(() => {
                         const ext = selectedFile?.format?.toLowerCase() || 'mp3';
-                        const cleanArtist = toCleanEnglishFilename(proposedMeta.artist || '');
-                        const cleanTitle = toCleanEnglishFilename(proposedMeta.title || '');
+                        const effectiveArtist = diffSelections.artist ? proposedMeta.artist : (originalMeta?.artist || proposedMeta.artist || '');
+                        const effectiveTitle = diffSelections.title ? proposedMeta.title : (originalMeta?.title || proposedMeta.title || '');
+                        const cleanArtist = toCleanEnglishFilename(effectiveArtist);
+                        const cleanTitle = toCleanEnglishFilename(effectiveTitle);
                         if (cleanArtist && cleanTitle) {
                           return `${cleanArtist} - ${cleanTitle}.${ext}`;
                         }
                         return cleanTitle ? `${cleanTitle}.${ext}` : selectedFile?.file_name;
                       })()}
                     </span>
-                    <input type="checkbox" defaultChecked id="diff-check-rename_file" />
+                    <input
+                      type="checkbox"
+                      checked={Boolean(diffSelections.rename_file)}
+                      onChange={(e) => setDiffSelections(prev => ({ ...prev, rename_file: e.target.checked }))}
+                    />
                   </div>
                 </div>
 
@@ -1777,19 +2681,21 @@ export default function App() {
                     onClick={() => {
                       const mergedMeta = { ...proposedMeta };
                       ['title','artist','album','album_artist','year','genre','track_number','disc_number','bpm','key'].forEach(k => {
-                        const el = document.getElementById(`diff-check-${k}`);
-                        if (el && !el.checked) mergedMeta[k] = originalMeta?.[k] || '';
+                        if (!diffSelections[k]) mergedMeta[k] = originalMeta?.[k] || '';
                       });
-                      const lyricsCheck = document.getElementById('diff-check-lyrics');
-                      if (lyricsCheck && !lyricsCheck.checked) {
+                      if (!diffSelections.lyrics) {
                         mergedMeta.lyrics = originalMeta?.lyrics || '';
                         mergedMeta.synced_lyrics = originalMeta?.synced_lyrics || '';
                       }
-                      const coverCheck = document.getElementById('diff-check-cover_url');
-                      const coverUrlToSave = (!coverCheck || coverCheck.checked) ? proposedMeta.cover_url : null;
-                      const renameCheck = document.getElementById('diff-check-rename_file');
-                      const doRename = renameCheck ? renameCheck.checked : true;
-                      saveTags(mergedMeta, coverUrlToSave, doRename, "{artist} - {title}");
+                      const coverUrlToSave = diffSelections.cover_url ? (proposedMeta.cover_url || null) : null;
+                      if (!diffSelections.cover_url) {
+                        mergedMeta.cover_url = '';
+                      }
+                      const doRename = Boolean(diffSelections.rename_file);
+                      const targetPattern = organizeEnabled
+                        ? (organizePattern || "{artist}/{album} ({year})/{track_number:02d} - {title}")
+                        : "{artist} - {title}";
+                      saveTags(mergedMeta, coverUrlToSave, doRename, targetPattern);
                     }}
                   >
                     {isSaving ? <RefreshCw className="animate-spin" size={16} /> : null}
@@ -2074,9 +2980,7 @@ export default function App() {
                             className="btn-secondary text-xs"
                             style={{ padding: '0.35rem 0.7rem' }}
                             onClick={() => {
-                              setOriginalMeta({ ...editedMeta });
-                              setProposedMeta(autoCheckResult);
-                              setShowDiffModal(true);
+                              openDiffPanel(selectedFile, { ...editedMeta }, autoCheckResult);
                             }}
                           >
                             Review Diff
@@ -2094,47 +2998,294 @@ export default function App() {
                   })()}
                 </div>
 
-                {/* Lyrics Section */}
+                {/* Lyrics Finder & Sync Studio Section */}
                 <div className="mb-4">
-                  <div className="lyrics-tabs">
-                    <button 
-                      className={`lyrics-tab-btn ${lyricsTab === 'plain' ? 'active' : ''}`}
-                      onClick={() => setLyricsTab('plain')}
+                  <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
+                    <div className="lyrics-tabs" style={{ marginBottom: 0 }}>
+                      <button 
+                        type="button"
+                        className={`lyrics-tab-btn ${lyricsTab === 'plain' ? 'active' : ''}`}
+                        onClick={() => setLyricsTab('plain')}
+                      >
+                        Plain Lyrics
+                      </button>
+                      <button 
+                        type="button"
+                        className={`lyrics-tab-btn ${lyricsTab === 'synced' ? 'active' : ''}`}
+                        onClick={() => setLyricsTab('synced')}
+                      >
+                        Synced (LRC)
+                      </button>
+                      <button
+                        type="button"
+                        className={`lyrics-tab-btn ${lyricsTab === 'studio' ? 'active' : ''}`}
+                        onClick={openSyncStudioTab}
+                        title="Listen to the track and tap to sync plain lyrics line by line"
+                      >
+                        Sync Studio
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-secondary text-xs flex items-center gap-1"
+                      style={{ padding: '0.3rem 0.65rem' }}
+                      disabled={isSearchingLyrics}
+                      onClick={() => handleFindLyrics(lyricsSearchQuery)}
+                      title="Search LRCLIB & Lyrics.ovh matched by this song's exact duration"
                     >
-                      Plain Lyrics
-                    </button>
-                    <button 
-                      className={`lyrics-tab-btn ${lyricsTab === 'synced' ? 'active' : ''}`}
-                      onClick={() => setLyricsTab('synced')}
-                    >
-                      Synced (LRC)
+                      {isSearchingLyrics ? <RefreshCw size={12} className="animate-spin" /> : <Search size={12} />}
+                      {isSearchingLyrics ? 'Searching...' : 'Find Lyrics'}
                     </button>
                   </div>
 
-                  {lyricsTab === 'plain' ? (
+                  {/* Optional custom lyrics query bar */}
+                  <div className="flex gap-2 mb-2">
+                    <input
+                      type="text"
+                      className="detail-input text-xs flex-1"
+                      placeholder="Optional custom lyrics search (leave empty to use Artist + Title)"
+                      value={lyricsSearchQuery}
+                      onChange={(e) => setLyricsSearchQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleFindLyrics(lyricsSearchQuery);
+                        }
+                      }}
+                    />
+                  </div>
+
+                  {/* Duration-ranked lyrics candidate picker */}
+                  {lyricsCandidates.length > 0 && (
+                    <div className="lyrics-candidates-box mb-3">
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-xxs font-semibold text-primary">
+                          Select a Lyrics Match ({lyricsCandidates.length} found)
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-xs"
+                          onClick={() => setLyricsCandidates([])}
+                          title="Close lyrics results"
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                      <div className="flex flex-col gap-1" style={{ maxHeight: '175px', overflowY: 'auto' }}>
+                        {lyricsCandidates.map((cand) => (
+                          <div key={cand.id} className="lyrics-candidate-row">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1 flex-wrap">
+                                <span className={`badge ${cand.has_synced ? 'badge-lyrics' : 'badge-no-lyrics'}`} style={{ fontSize: '0.62rem', padding: '0.1rem 0.35rem' }}>
+                                  {cand.has_synced ? 'Synced LRC' : 'Plain'}
+                                </span>
+                                <span className="text-xs font-semibold truncate">{cand.title || 'Unknown'}</span>
+                                <span className="text-xxs text-muted truncate">— {cand.artist}</span>
+                              </div>
+                              <div className="text-xxs text-muted flex items-center gap-2 flex-wrap mt-0.5">
+                                <span>{cand.source}</span>
+                                {cand.album && <span className="truncate" style={{ maxWidth: '150px' }}>{cand.album}</span>}
+                                {cand.duration && (
+                                  <span className="font-mono">
+                                    {formatTime(cand.duration)}
+                                    {cand.duration_diff !== null && cand.duration_diff !== undefined && (
+                                      <span style={{ color: cand.duration_diff <= 2 ? 'var(--accent-success)' : cand.duration_diff <= 6 ? '#f59e0b' : 'var(--accent-error)' }}>
+                                        {' '}(±{cand.duration_diff}s)
+                                      </span>
+                                    )}
+                                  </span>
+                                )}
+                                <span>{cand.line_count} lines</span>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn-primary text-xs"
+                              style={{ padding: '0.25rem 0.6rem', flexShrink: 0 }}
+                              onClick={() => applyLyricsCandidate(cand)}
+                            >
+                              <Check size={11} /> Use
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {lyricsTab === 'plain' && (
                     <textarea 
                       className="textarea-lyrics"
-                      placeholder="Paste plain lyrics text here..."
+                      placeholder="Paste plain lyrics text here or click Find Lyrics..."
                       value={editedMeta?.lyrics || ''}
                       onChange={(e) => handleFieldChange('lyrics', e.target.value)}
                     />
-                  ) : (
+                  )}
+
+                  {lyricsTab === 'synced' && (
                     <div>
+                      {/* Synced LRC Toolbar: Timestamp Offset Shifter + Copy to Plain + Export .lrc */}
+                      <div className="lyrics-toolbar mb-2">
+                        <div className="flex items-center gap-1 flex-wrap">
+                          <span className="text-xxs text-muted mr-1">Shift timing:</span>
+                          <button type="button" className="btn-xs font-mono" onClick={() => shiftLrcLocally(-500)} title="Make lyrics appear 0.5s earlier">-0.5s</button>
+                          <button type="button" className="btn-xs font-mono" onClick={() => shiftLrcLocally(-100)} title="Make lyrics appear 0.1s earlier">-0.1s</button>
+                          <button type="button" className="btn-xs font-mono" onClick={() => shiftLrcLocally(100)} title="Make lyrics appear 0.1s later">+0.1s</button>
+                          <button type="button" className="btn-xs font-mono" onClick={() => shiftLrcLocally(500)} title="Make lyrics appear 0.5s later">+0.5s</button>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            className="btn-xs"
+                            disabled={!editedMeta?.synced_lyrics?.trim()}
+                            onClick={copySyncedToPlain}
+                            title="Copy timestamp-stripped text into Plain Lyrics"
+                          >
+                            <FileText size={11} /> To Plain
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-xs"
+                            disabled={isExportingLrc || !editedMeta?.synced_lyrics?.trim()}
+                            onClick={handleExportLrcFile}
+                            title="Save a .lrc sidecar file next to this song (supported by Musicolet & mobile players)"
+                          >
+                            <Download size={11} /> {isExportingLrc ? 'Saving...' : 'Export .lrc'}
+                          </button>
+                        </div>
+                      </div>
+
                       <textarea 
                         className="textarea-lyrics font-mono"
                         placeholder="[00:12.34]Synced lyric lines..."
                         value={editedMeta?.synced_lyrics || ''}
                         onChange={(e) => handleFieldChange('synced_lyrics', e.target.value)}
                       />
-                      {editedMeta?.synced_lyrics && (
-                        <div className="synced-lyrics-list mt-2">
-                          {parseLrcText(editedMeta.synced_lyrics).map((line, idx) => (
-                            <div key={idx} className="synced-line">
-                              <span className="synced-time">{line.time}</span>
-                              <span className="synced-text">{line.text}</span>
-                            </div>
-                          ))}
+
+                      {/* Live Interactive Synced Preview (highlights current line while playing; click any line to seek) */}
+                      {editedMeta?.synced_lyrics && (() => {
+                        const parsed = parseLrcText(editedMeta.synced_lyrics);
+                        if (parsed.length === 0) return null;
+                        const isThisPlaying = playingFile?.file_path === selectedFile?.file_path;
+                        let activeIdx = -1;
+                        if (isThisPlaying) {
+                          for (let i = 0; i < parsed.length; i++) {
+                            if (audioCurrentTime + 0.15 >= parsed[i].seconds) {
+                              activeIdx = i;
+                            } else {
+                              break;
+                            }
+                          }
+                        }
+                        return (
+                          <div className="synced-lyrics-list mt-2">
+                            {parsed.map((line, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                className={`synced-line synced-line-btn ${idx === activeIdx ? 'active' : ''}`}
+                                onClick={() => seekToLyricLine(line.seconds)}
+                                title="Click to jump playback to this line"
+                              >
+                                <span className="synced-time">{line.time}</span>
+                                <span className="synced-text">{line.text || '♪'}</span>
+                              </button>
+                            ))}
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  )}
+
+                  {lyricsTab === 'studio' && (
+                    <div
+                      className="sync-studio-panel"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.code === 'Space' || e.code === 'Enter') {
+                          e.preventDefault();
+                          stampCurrentStudioLine();
+                        }
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            className="btn-secondary text-xs flex items-center gap-1"
+                            style={{ padding: '0.3rem 0.65rem' }}
+                            onClick={() => {
+                              if (playingFile?.file_path === selectedFile?.file_path) {
+                                togglePlayPause();
+                              } else if (selectedFile) {
+                                playTrack(selectedFile);
+                              }
+                            }}
+                          >
+                            {playingFile?.file_path === selectedFile?.file_path && isPlaying ? <Pause size={12} /> : <Play size={12} />}
+                            {playingFile?.file_path === selectedFile?.file_path && isPlaying ? 'Pause' : 'Play Track'}
+                          </button>
+                          <span className="text-xs font-mono text-muted">
+                            {playingFile?.file_path === selectedFile?.file_path ? formatLrcTimestamp(audioCurrentTime) : '[00:00.00]'}
+                          </span>
                         </div>
+                        <div className="flex items-center gap-1">
+                          <button type="button" className="btn-xs" onClick={initSyncStudioFromPlain} title="Reload lines from Plain Lyrics">
+                            Reload Lines
+                          </button>
+                          <button type="button" className="btn-xs" disabled={syncStudioIndex <= 0} onClick={undoStudioStamp}>
+                            Undo
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-primary text-xs"
+                            style={{ padding: '0.28rem 0.65rem' }}
+                            disabled={Object.keys(syncStudioTimestamps).length === 0}
+                            onClick={applySyncStudioToLrc}
+                          >
+                            <CheckCircle2 size={12} /> Apply LRC
+                          </button>
+                        </div>
+                      </div>
+
+                      {syncStudioLines.length === 0 ? (
+                        <p className="text-xs text-muted">
+                          Add lyrics in the <strong>Plain Lyrics</strong> tab (or click <strong>Find Lyrics</strong>), then click <strong>Reload Lines</strong> to tap-sync them to the music.
+                        </p>
+                      ) : (
+                        <>
+                          <div className="flex items-center gap-2 mb-2">
+                            <button
+                              type="button"
+                              className="btn-primary flex-1 text-xs"
+                              style={{ padding: '0.5rem 0.75rem' }}
+                              disabled={syncStudioIndex >= syncStudioLines.length}
+                              onClick={stampCurrentStudioLine}
+                            >
+                              {syncStudioIndex >= syncStudioLines.length
+                                ? 'All lines stamped! Click Apply LRC above.'
+                                : `Stamp Line ${syncStudioIndex + 1} / ${syncStudioLines.length} (Space / Click)`}
+                            </button>
+                          </div>
+                          <div className="synced-lyrics-list">
+                            {syncStudioLines.map((line, idx) => {
+                              const stamped = syncStudioTimestamps[idx];
+                              const isCurrent = idx === syncStudioIndex;
+                              return (
+                                <div
+                                  key={idx}
+                                  className={`synced-line ${isCurrent ? 'studio-current' : ''} ${stamped !== undefined ? 'studio-done' : ''}`}
+                                  style={{ cursor: 'pointer', padding: '0.2rem 0.4rem', borderRadius: '4px' }}
+                                  onClick={() => setSyncStudioIndex(idx)}
+                                >
+                                  <span className="synced-time">
+                                    {stamped !== undefined ? formatLrcTimestamp(stamped) : isCurrent ? '▶ NEXT' : '--:--.--'}
+                                  </span>
+                                  <span className="synced-text">{line}</span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </>
                       )}
                     </div>
                   )}
@@ -2162,18 +3313,69 @@ export default function App() {
                         onChange={(e) => setOrganizePattern(e.target.value)}
                       />
                       <label className="text-xs">Output Base Directory (leave empty to keep same)</label>
-                      <input 
-                        type="text" 
-                        className="detail-input text-xs" 
-                        placeholder="e.g. D:\OrganizedMusic"
-                        value={customOutDir}
-                        onChange={(e) => setCustomOutDir(e.target.value)}
-                      />
+                      <div className="flex gap-2">
+                        <input 
+                          type="text" 
+                          className="detail-input text-xs flex-1" 
+                          placeholder="e.g. D:\OrganizedMusic"
+                          value={customOutDir}
+                          onChange={(e) => setCustomOutDir(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="btn-secondary text-xs flex items-center gap-1"
+                          disabled={isBrowsingFolder}
+                          onClick={() => browseForFolder(customOutDir || scanPath, 'Select Output Base Directory', (chosen) => setCustomOutDir(chosen))}
+                        >
+                          <FolderOpen size={12} /> Browse
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
 
-                {/* Manual Search Overrides */}
+                {/* Check & Fix Checkboxes + Resolver Mode Switcher */}
+                <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
+                  <div className="fix-options-row" role="group" aria-label="What to check and fix">
+                    <span className="text-xxs text-muted font-semibold">Check & Fix:</span>
+                    <label className="fix-option-checkbox">
+                      <input type="checkbox" checked={allFixSelected} onChange={() => toggleFixOption('all')} />
+                      <span>All</span>
+                    </label>
+                    <label className="fix-option-checkbox">
+                      <input type="checkbox" checked={fixOptions.metadata} onChange={() => toggleFixOption('metadata')} />
+                      <span>Metadata</span>
+                    </label>
+                    <label className="fix-option-checkbox">
+                      <input type="checkbox" checked={fixOptions.cover} onChange={() => toggleFixOption('cover')} />
+                      <span>Cover Photo</span>
+                    </label>
+                    <label className="fix-option-checkbox">
+                      <input type="checkbox" checked={fixOptions.lyrics} onChange={() => toggleFixOption('lyrics')} />
+                      <span>Lyrics</span>
+                    </label>
+                  </div>
+                  <div className="downloader-mode-toggle" role="group" aria-label="Metadata resolver mode">
+                    <button
+                      type="button"
+                      className={`downloader-mode-btn ${resolverMode === 'official' ? 'active' : ''}`}
+                      style={{ padding: '0.2rem 0.55rem', fontSize: '0.7rem' }}
+                      onClick={() => handleResolverModeChange('official')}
+                      title="Search official music websites (Apple Music, Deezer, MusicBrainz, LRCLIB + Persian catalog fallback)"
+                    >
+                      Official Sites
+                    </button>
+                    <button
+                      type="button"
+                      className={`downloader-mode-btn ${resolverMode === 'pipeline' ? 'active' : ''}`}
+                      style={{ padding: '0.2rem 0.55rem', fontSize: '0.7rem' }}
+                      onClick={() => handleResolverModeChange('pipeline')}
+                      title="Use the legacy multi-API & Gemini pipeline configured in Settings"
+                    >
+                      API Pipeline
+                    </button>
+                  </div>
+                </div>
                 <div className="flex gap-2 mb-4">
                   <input 
                     type="text" 
@@ -2188,6 +3390,14 @@ export default function App() {
                     onClick={() => autoIdentify(selectedFile, manualSearchQuery)}
                   >
                     <Search size={12} /> Search
+                  </button>
+                  <button
+                    className="btn-secondary text-xs flex items-center gap-1"
+                    disabled={isIdentifying}
+                    onClick={() => geminiIdentify(selectedFile)}
+                    title="Ask Gemini AI directly to identify this track from its filename and tags"
+                  >
+                    <Sparkles size={12} /> Gemini AI
                   </button>
                 </div>
 
@@ -2224,13 +3434,326 @@ export default function App() {
           )}
 
 
+          {activeTab === 'player' && (
+            <MusicPlayerView
+              apiBase={API_BASE}
+              defaultSourceDir={scanPath}
+              playingFile={playingFile}
+              isPlaying={isPlaying}
+              audioCurrentTime={audioCurrentTime}
+              onPlayTrack={playFromPlayerQueue}
+              onTogglePlayPause={togglePlayPause}
+              onSeek={commitSeek}
+              playerShuffle={playerShuffle}
+              onToggleShuffle={() => setPlayerShuffle(prev => !prev)}
+              playerRepeat={playerRepeat}
+              onCycleRepeat={() => setPlayerRepeat(prev => (prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off'))}
+              browseForFolder={browseForFolder}
+              showStatus={showStatus}
+              formatTime={formatTime}
+              parseLrcText={parseLrcText}
+              onSearchArtistOnline={searchArtistOnline}
+            />
+          )}
+
+          {activeTab === 'downloader' && (
+            <div className="downloader-panel">
+              <div className="details-header" style={{ marginBottom: '0.25rem' }}>
+                <span className="flex items-center gap-2">
+                  <Download size={18} /> Music Downloader
+                </span>
+              </div>
+
+              {/* Search Mode + Search Bar */}
+              <form className="downloader-search-row" onSubmit={handleScraperSearch}>
+                <div className="downloader-mode-toggle" role="group" aria-label="Search by">
+                  <button
+                    type="button"
+                    className={`downloader-mode-btn ${downloaderSearchMode === 'artist' ? 'active' : ''}`}
+                    onClick={() => setDownloaderSearchMode('artist')}
+                  >
+                    Singer
+                  </button>
+                  <button
+                    type="button"
+                    className={`downloader-mode-btn ${downloaderSearchMode === 'title' ? 'active' : ''}`}
+                    onClick={() => setDownloaderSearchMode('title')}
+                  >
+                    Song Title
+                  </button>
+                  <button
+                    type="button"
+                    className={`downloader-mode-btn ${downloaderSearchMode === 'all' ? 'active' : ''}`}
+                    onClick={() => setDownloaderSearchMode('all')}
+                  >
+                    Both
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  className="detail-input flex-1"
+                  value={downloaderQuery}
+                  onChange={(e) => setDownloaderQuery(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="btn-primary"
+                  disabled={isSearchingScraper}
+                >
+                  {isSearchingScraper ? <RefreshCw className="animate-spin" size={15} /> : <Search size={15} />}
+                  {isSearchingScraper ? 'Searching...' : 'Search'}
+                </button>
+              </form>
+
+              {/* Target Folder, Library Duplicate Check & Options */}
+              <div className="downloader-options-box">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-secondary flex-shrink-0" style={{ width: '74px' }}>Save to:</span>
+                  <input
+                    type="text"
+                    className="detail-input text-xs flex-1"
+                    placeholder="e.g. C:\Music\Downloads"
+                    value={downloadOutputDir}
+                    onChange={(e) => setDownloadOutputDir(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn-xs flex-shrink-0"
+                    disabled={isBrowsingFolder}
+                    onClick={() =>
+                      browseForFolder(downloadOutputDir || scanPath, 'Select Download Folder', (chosen) => {
+                        setDownloadOutputDir(chosen);
+                      })
+                    }
+                  >
+                    <FolderOpen size={12} /> Browse
+                  </button>
+                </div>
+
+                {checkLibraryExists && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-secondary flex-shrink-0" style={{ width: '74px' }}>Library dir:</span>
+                    <input
+                      type="text"
+                      className="detail-input text-xs flex-1"
+                      placeholder="e.g. C:\Music\Library (scans subfolders + ID3 tags)"
+                      value={libraryCheckDir}
+                      onChange={(e) => setLibraryCheckDir(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-xs flex-shrink-0"
+                      disabled={isBrowsingFolder}
+                      onClick={() =>
+                        browseForFolder(libraryCheckDir || scanPath, 'Select Music Library Directory to Check', (chosen) => {
+                          setLibraryCheckDir(chosen);
+                        })
+                      }
+                    >
+                      <FolderOpen size={12} /> Browse
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-4 flex-wrap text-xs text-secondary">
+                  <label className="flex items-center gap-1.5 cursor-pointer" title="Scan your music library directory (including subfolders & ID3 tags) and tag matching search results as Already Exists">
+                    <input
+                      type="checkbox"
+                      checked={checkLibraryExists}
+                      onChange={(e) => setCheckLibraryExists(e.target.checked)}
+                    />
+                    Check music directory for existing songs
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={hideAlreadyExisting}
+                      onChange={(e) => setHideAlreadyExisting(e.target.checked)}
+                    />
+                    Hide already existing
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includeRemixes}
+                      onChange={(e) => setIncludeRemixes(e.target.checked)}
+                    />
+                    Include Remixes
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={cleanDownloadedTags}
+                      onChange={(e) => setCleanDownloadedTags(e.target.checked)}
+                    />
+                    Auto-clean site tags
+                  </label>
+                </div>
+              </div>
+
+              {downloaderError && (
+                <div className="text-xs text-error" style={{ padding: '0.5rem 0.75rem', background: 'rgba(244,63,94,0.1)', borderRadius: '6px', border: '1px solid rgba(244,63,94,0.3)' }}>
+                  {downloaderError}
+                </div>
+              )}
+
+              {/* Results Header */}
+              {downloaderTotal !== null && !isSearchingScraper && (
+                <div className="flex items-center justify-between text-xs text-secondary">
+                  <span className="flex items-center gap-2 flex-wrap">
+                    <span>
+                      <strong className="text-primary">{downloaderNewCount}</strong> new song(s) not in your library
+                      {downloaderExistingCount > 0 && !hideAlreadyExisting && (
+                        <span className="ml-2 text-warning">· {downloaderExistingCount} already exist</span>
+                      )}
+                    </span>
+                    {resolvedArtistInfo && resolvedArtistInfo.canonical_name && resolvedArtistInfo.source !== 'raw' && (
+                      <span className="summary-chip" title={`Verified via ${resolvedArtistInfo.source}`}>
+                        Artist: {resolvedArtistInfo.canonical_name}
+                        {resolvedArtistInfo.persian_name && resolvedArtistInfo.persian_name !== resolvedArtistInfo.canonical_name
+                          ? ` (${resolvedArtistInfo.persian_name})`
+                          : ''}
+                      </span>
+                    )}
+                  </span>
+                </div>
+              )}
+
+              {/* Results List */}
+              <div className="downloader-results-list">
+                {isSearchingScraper && (
+                  <div className="text-center p-6 text-secondary text-sm flex flex-col items-center gap-2">
+                    <RefreshCw className="animate-spin" size={24} />
+                    <span>Searching for matching songs & direct high-quality MP3 links...</span>
+                  </div>
+                )}
+
+                {!isSearchingScraper && downloaderResults.length === 0 && downloaderTotal === null && (
+                  <div className="text-center p-6 text-muted text-sm flex flex-col items-center gap-2">
+                    <Globe size={36} style={{ opacity: 0.45 }} />
+                    <p>Search any Persian artist or track name to scrape songs and download directly in 320 kbps MP3.</p>
+                  </div>
+                )}
+
+                {!isSearchingScraper && downloaderResults.length === 0 && downloaderTotal === 0 && (
+                  <div className="text-center p-6 text-muted text-sm">
+                    No downloadable MP3 tracks matched your query. Try Persian or English spelling.
+                  </div>
+                )}
+
+                {!isSearchingScraper && downloaderResults
+                  .filter(track => !hideAlreadyExisting || !(track.already_exists || track.already_downloaded))
+                  .map((track) => {
+                  const dlState = downloadStates[track.id];
+                  const isDownloading = dlState?.status === 'downloading';
+                  const isDone = dlState?.status === 'done';
+                  const existsLocally = Boolean(track.already_exists || track.already_downloaded);
+                  const isPreviewing = playingFile?.is_remote_stream && playingFile?.id === track.id && isPlaying;
+
+                  return (
+                    <div key={track.id} className={`downloader-track-card ${existsLocally && !isDone ? 'already-exists' : ''}`}>
+                      <div className="downloader-track-cover">
+                        {track.cover_url ? (
+                          <img src={track.cover_url} alt={track.title} loading="lazy" />
+                        ) : (
+                          <Music size={20} className="text-muted" />
+                        )}
+                      </div>
+
+                      <div className="downloader-track-info">
+                        <div className="downloader-track-title" title={track.title}>
+                          {track.title}
+                        </div>
+                        <div className="downloader-track-artist" title={track.artist}>
+                          {track.artist}
+                          {track.persian_title && track.persian_title !== track.title && (
+                            <span className="downloader-persian-sub"> · {track.persian_title}</span>
+                          )}
+                        </div>
+                        <div className="downloader-track-meta">
+                          <span className="badge badge-identified" style={{ fontSize: '0.62rem', padding: '0.08rem 0.4rem' }}>
+                            {track.best_quality || '320'} kbps
+                          </span>
+                          {track.is_remix && (
+                            <span className="badge badge-lyrics" style={{ fontSize: '0.62rem', padding: '0.08rem 0.4rem' }}>
+                              Remix
+                            </span>
+                          )}
+                          {track.from_collection && (
+                            <span className="summary-chip" style={{ fontSize: '0.62rem', padding: '0.08rem 0.4rem' }} title={track.from_collection}>
+                              Playlist
+                            </span>
+                          )}
+                          {track.date && (
+                            <span className="text-xxs text-muted">{track.date}</span>
+                          )}
+                          {existsLocally && !isDone && (
+                            <span
+                              className="downloader-exists-badge"
+                              title={track.existing_path ? `Found at: ${track.existing_path}` : 'Already exists in your music directory'}
+                            >
+                              ✓ Already Exists
+                            </span>
+                          )}
+                          {isDone && (
+                            <span className="text-xxs text-success">
+                              ✓ Saved ({dlState.bitrate}k · {dlState.sizeMb} MB)
+                            </span>
+                          )}
+                          {dlState?.status === 'error' && (
+                            <span className="text-xxs text-error">{dlState.error}</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="downloader-track-actions">
+                        <button
+                          type="button"
+                          className={`btn-xs ${isPreviewing ? 'active-preview' : ''}`}
+                          onClick={() => playDownloaderTrack(track)}
+                          title={isPreviewing ? 'Pause' : 'Play in app'}
+                        >
+                          {isPreviewing ? <Pause size={12} /> : <Play size={12} />}
+                        </button>
+
+                        {track.page_url && (
+                          <a
+                            href={track.page_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="btn-xs"
+                            title="Open source page"
+                          >
+                            <ExternalLink size={12} />
+                          </a>
+                        )}
+
+                        <button
+                          type="button"
+                          className={`btn-primary downloader-dl-btn ${isDone ? 'done' : ''}`}
+                          disabled={isDownloading}
+                          onClick={() => handleDownloadScrapedTrack(track)}
+                        >
+                          {isDownloading ? (
+                            <RefreshCw className="animate-spin" size={13} />
+                          ) : isDone ? (
+                            <Check size={13} />
+                          ) : (
+                            <Download size={13} />
+                          )}
+                          {isDownloading ? 'Saving...' : isDone ? 'Saved' : 'Download'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {activeTab === 'transcoder' && (
             <div className="transcoder-grid">
               <div className="details-header">Audio Transcoder</div>
-              
-              <p className="text-sm text-secondary">
-                Convert audio formats lossy or lossless. Select tracks in the organizer, configure the target codec below, and transcode.
-              </p>
 
               {/* Target Formats */}
               <div className="transcoder-controls">
@@ -2277,7 +3800,18 @@ export default function App() {
 
               {/* Scanned files checklist */}
               <div>
-                <label className="text-xs font-semibold text-secondary block mb-2">SELECT FILES TO CONVERT:</label>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <label className="text-xs font-semibold text-secondary">SELECT FILES TO CONVERT:</label>
+                  <label className="text-xs flex items-center gap-2 cursor-pointer text-primary">
+                    <input
+                      type="checkbox"
+                      disabled={files.length === 0}
+                      checked={files.length > 0 && selectedTranscodeFiles.length === files.length}
+                      onChange={handleToggleTranscodeSelectAll}
+                    />
+                    <span>Select All ({selectedTranscodeFiles.length}/{files.length})</span>
+                  </label>
+                </div>
                 <div className="transcoder-file-list">
                   {files.map(file => (
                     <label key={file.file_path}>
@@ -2328,6 +3862,18 @@ export default function App() {
               {/* Segmented Sub-Tabs */}
               <div className="settings-subtabs">
                 <button
+                  className={`settings-subtab ${settingsSubTab === 'appearance' ? 'active' : ''}`}
+                  onClick={() => setSettingsSubTab('appearance')}
+                >
+                  <Palette size={14} /> Appearance
+                </button>
+                <button
+                  className={`settings-subtab ${settingsSubTab === 'sources' ? 'active' : ''}`}
+                  onClick={() => setSettingsSubTab('sources')}
+                >
+                  <Globe size={14} /> Download Sources
+                </button>
+                <button
                   className={`settings-subtab ${settingsSubTab === 'pipeline' ? 'active' : ''}`}
                   onClick={() => setSettingsSubTab('pipeline')}
                 >
@@ -2346,6 +3892,113 @@ export default function App() {
                   <FolderCog size={14} /> Organization
                 </button>
               </div>
+
+              {/* ── SUB-TAB 0: APPEARANCE & THEMES ── */}
+              {settingsSubTab === 'appearance' && (
+                <div className="flex flex-col gap-4">
+                  <div className="settings-card">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="settings-card-title">Color Theme & Gradient</span>
+                      <span className="summary-chip">Saved automatically</span>
+                    </div>
+                    <p className="text-xs text-secondary">
+                      Choose the backdrop gradient and accent palette used across the liquid-glass interface.
+                    </p>
+                    <div className="theme-grid">
+                      {APP_THEMES.map((t) => {
+                        const isSelected = appTheme === t.id;
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            className={`theme-card ${isSelected ? 'active' : ''}`}
+                            onClick={() => setAppTheme(t.id)}
+                          >
+                            <div className={`theme-swatch-preview ${t.swatchClass}`} />
+                            <div className="flex items-center justify-between gap-2 w-full">
+                              <span className="font-semibold text-sm text-primary">{t.name}</span>
+                              {isSelected && (
+                                <span className="badge badge-identified">Active</span>
+                              )}
+                            </div>
+                            <span className="text-xs text-muted">{t.desc}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ── SUB-TAB 0.5: DOWNLOAD SOURCES ── */}
+              {settingsSubTab === 'sources' && (() => {
+                const activeSites = scraperProviders.filter(p => p.status === 'active');
+                const plannedSites = scraperProviders.filter(p => p.status !== 'active');
+                return (
+                  <div className="flex flex-col gap-4">
+                    <div className="settings-summary-bar">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="provider-status-pill ready">{activeSites.length} Active</span>
+                        <span className="summary-chip">{plannedSites.length} Planned</span>
+                      </div>
+                      <span className="text-xs text-secondary">
+                        Searches all active sites in parallel &amp; deduplicates matching songs
+                      </span>
+                    </div>
+
+                    <div className="settings-card">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="settings-card-title">Active Download Websites</span>
+                        <span className="text-xs text-muted">Direct web scraping · Highest bitrate</span>
+                      </div>
+                      <div className="flex flex-col gap-2">
+                        {activeSites.map(site => (
+                          <div key={site.id} className="pipeline-step-row">
+                            <div className="flex flex-col min-w-0">
+                              <span className="text-sm font-semibold text-primary">{site.domain}</span>
+                              <span className="text-xs text-muted">{site.description}</span>
+                            </div>
+                            <div className="flex items-center gap-2 flex-shrink-0">
+                              <span className="provider-status-pill ready">Active</span>
+                              {site.base_url && (
+                                <a
+                                  href={site.base_url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="btn-xs"
+                                  title={`Open ${site.domain}`}
+                                >
+                                  <ExternalLink size={12} />
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {plannedSites.length > 0 && (
+                      <div className="settings-card">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="settings-card-title">Planned Websites (Future Reference)</span>
+                          <span className="text-xs text-muted">Not scraped yet</span>
+                        </div>
+                        <div className="flex flex-col gap-2">
+                          {plannedSites.map(site => (
+                            <div key={site.id} className="pipeline-step-row">
+                              <div className="flex flex-col min-w-0">
+                                <span className="text-sm font-medium text-secondary">{site.domain}</span>
+                                <span className="text-xs text-muted">{site.description}</span>
+                              </div>
+                              <span className="summary-chip">Planned</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* ── SUB-TAB 1: APIS & PIPELINE ── */}
               {settingsSubTab === 'pipeline' && (() => {
@@ -2795,13 +4448,23 @@ export default function App() {
 
                       <div>
                         <label className="text-xs text-secondary block mb-1">Default Output Base Directory (optional)</label>
-                        <input
-                          type="text"
-                          className="detail-input w-full"
-                          value={customOutDir}
-                          onChange={(e) => setCustomOutDir(e.target.value)}
-                          placeholder="Leave empty to keep files in their current folder"
-                        />
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            className="detail-input flex-1"
+                            value={customOutDir}
+                            onChange={(e) => setCustomOutDir(e.target.value)}
+                            placeholder="Leave empty to keep files in their current folder"
+                          />
+                          <button
+                            type="button"
+                            className="btn-secondary text-xs flex items-center gap-1"
+                            disabled={isBrowsingFolder}
+                            onClick={() => browseForFolder(customOutDir || scanPath, 'Select Default Output Directory', (chosen) => setCustomOutDir(chosen))}
+                          >
+                            <FolderOpen size={14} /> Browse
+                          </button>
+                        </div>
                       </div>
 
                       <div className="test-result" style={{ marginTop: '0.25rem' }}>
@@ -2823,24 +4486,27 @@ export default function App() {
       {/* Hidden HTML5 Audio Element (always mounted for instant playback) */}
       <audio
         ref={audioRef}
+        preload="metadata"
         onTimeUpdate={() => {
-          if (audioRef.current) {
+          if (audioRef.current && !isSeekingRef.current) {
             setAudioCurrentTime(audioRef.current.currentTime || 0);
           }
         }}
         onLoadedMetadata={() => {
-          if (audioRef.current) {
-            setAudioDuration(audioRef.current.duration || 0);
+          if (audioRef.current && Number.isFinite(audioRef.current.duration)) {
+            setAudioDuration(audioRef.current.duration);
+          }
+        }}
+        onDurationChange={() => {
+          if (audioRef.current && Number.isFinite(audioRef.current.duration)) {
+            setAudioDuration(audioRef.current.duration);
           }
         }}
         onPlay={() => setIsPlaying(true)}
         onPause={() => setIsPlaying(false)}
         onEnded={() => {
           setIsPlaying(false);
-          const idx = playingFile ? files.findIndex(f => f.file_path === playingFile.file_path) : -1;
-          if (idx !== -1 && idx + 1 < files.length) {
-            playTrack(files[idx + 1]);
-          }
+          playAdjacentTrack(1, true);
         }}
         onError={() => {
           setIsPlaying(false);
@@ -2852,7 +4518,7 @@ export default function App() {
 
       {/* Docked Bottom Mini-Player */}
       {playingFile && (
-        <footer className="audio-player-bar">
+        <footer className="audio-player-bar glassify">
           <div className="player-track-info">
             <Music size={18} className="text-success flex-shrink-0" />
             <div className="flex flex-col min-w-0">
@@ -2872,7 +4538,9 @@ export default function App() {
               <button
                 className="player-ctrl-btn"
                 onClick={() => playAdjacentTrack(-1)}
-                disabled={files.findIndex(f => f.file_path === playingFile.file_path) <= 0}
+                disabled={playingFile.is_remote_stream
+                  ? downloaderResults.findIndex(t => t.id === playingFile.id) <= 0
+                  : files.findIndex(f => f.file_path === playingFile.file_path) <= 0}
                 title="Previous track"
               >
                 <SkipBack size={16} />
@@ -2888,6 +4556,10 @@ export default function App() {
                 className="player-ctrl-btn"
                 onClick={() => playAdjacentTrack(1)}
                 disabled={(() => {
+                  if (playingFile.is_remote_stream) {
+                    const idx = downloaderResults.findIndex(t => t.id === playingFile.id);
+                    return idx === -1 || idx >= downloaderResults.length - 1;
+                  }
                   const idx = files.findIndex(f => f.file_path === playingFile.file_path);
                   return idx === -1 || idx >= files.length - 1;
                 })()}
@@ -2897,15 +4569,29 @@ export default function App() {
               </button>
             </div>
             <div className="player-seek-row">
-              <span className="player-time">{formatTime(audioCurrentTime)}</span>
+              <span className="player-time">
+                {formatTime(seekPreviewTime !== null ? seekPreviewTime : audioCurrentTime)}
+              </span>
               <input
                 type="range"
                 className="player-range"
+                style={{
+                  '--range-pct': `${audioDuration > 0 ? Math.min(100, Math.max(0, ((seekPreviewTime !== null ? seekPreviewTime : audioCurrentTime) / audioDuration) * 100)) : 0}%`
+                }}
                 min={0}
                 max={audioDuration || 0}
                 step="0.1"
-                value={Math.min(audioCurrentTime, audioDuration || 0)}
-                onChange={handleSeek}
+                value={seekPreviewTime !== null ? seekPreviewTime : Math.min(audioCurrentTime, audioDuration || 0)}
+                onPointerDown={() => { isSeekingRef.current = true; }}
+                onPointerUp={(e) => {
+                  isSeekingRef.current = false;
+                  commitSeek(parseFloat(e.currentTarget.value));
+                }}
+                onPointerCancel={() => {
+                  isSeekingRef.current = false;
+                  setSeekPreviewTime(null);
+                }}
+                onChange={handleSeekChange}
                 disabled={!audioDuration}
               />
               <span className="player-time">{formatTime(audioDuration)}</span>
@@ -2923,7 +4609,10 @@ export default function App() {
             <input
               type="range"
               className="player-range"
-              style={{ maxWidth: '90px' }}
+              style={{
+                maxWidth: '90px',
+                '--range-pct': `${(isMuted ? 0 : audioVolume) * 100}%`
+              }}
               min={0}
               max={1}
               step="0.02"

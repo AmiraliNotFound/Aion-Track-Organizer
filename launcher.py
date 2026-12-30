@@ -5,19 +5,57 @@ import socket
 import sys
 import threading
 import time
+import urllib.request
 import webbrowser
 
 # Ensure project root is on sys.path
 if getattr(sys, "frozen", False):
     BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+    EXE_DIR = os.path.dirname(os.path.abspath(sys.executable))
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    EXE_DIR = BASE_DIR
 
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+
+def _setup_windowless_stdio() -> None:
+    """
+    When built with PyInstaller console=False, sys.stdout and sys.stderr are None.
+    Redirect them to a log file (falling back to os.devnull) so print() and
+    libraries never crash trying to write to None.
+    """
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        log_dir = os.path.join(EXE_DIR, "Aion-Track-Organizer", "logs")
+        if not os.path.isdir(os.path.dirname(log_dir)):
+            log_dir = os.path.join(EXE_DIR, "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        log_file = open(os.path.join(log_dir, "aion_launcher.log"), "a", encoding="utf-8", buffering=1)
+    except Exception:
+        log_file = open(os.devnull, "w", encoding="utf-8")
+
+    if sys.stdout is None:
+        sys.stdout = log_file
+    if sys.stderr is None:
+        sys.stderr = log_file
+
+
+_setup_windowless_stdio()
+
 import uvicorn
 from backend.main import app
+
+
+def is_aion_running(host: str, port: int) -> bool:
+    """Check if an instance of Aion Track Organizer is already listening on host:port."""
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/api/downloader/providers", timeout=0.6) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
 
 
 def find_free_port(preferred_port: int = 8000, max_tries: int = 20) -> int:
@@ -50,18 +88,14 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true", help="Do not open the browser automatically")
     args = parser.parse_args()
 
-    port = find_free_port(args.port)
-    url = f"http://{args.host}:{port}"
+    # Single-instance convenience: if Aion is already running on the preferred port,
+    # simply open the browser tab and exit without spawning a duplicate server.
+    if is_aion_running(args.host, args.port):
+        if not args.no_browser:
+            webbrowser.open(f"http://{args.host}:{args.port}")
+        return
 
-    print("=" * 56)
-    print("           AION TRACK ORGANIZER")
-    print("=" * 56)
-    print(f"  Web UI URL : {url}")
-    if getattr(sys, "frozen", False):
-        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
-        print(f"  Config .env: {os.path.join(exe_dir, '.env')} (optional)")
-    print("  Close this window or press Ctrl+C to stop the app.")
-    print("=" * 56)
+    port = find_free_port(args.port)
 
     if not args.no_browser:
         threading.Thread(
@@ -70,7 +104,15 @@ def main() -> None:
             daemon=True,
         ).start()
 
-    uvicorn.run(app, host=args.host, port=port, log_level="info")
+    # Disable uvicorn's TTY-dependent default log_config when running windowless
+    is_windowless = getattr(sys, "frozen", False)
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=port,
+        log_level="warning" if is_windowless else "info",
+        log_config=None if is_windowless else uvicorn.config.LOGGING_CONFIG,
+    )
 
 
 if __name__ == "__main__":

@@ -7,10 +7,12 @@ datas = [(os.path.join(SPECPATH, 'frontend', 'dist'), 'frontend_dist')]
 _local_env = os.path.join(SPECPATH, 'backend', '.env')
 if os.path.exists(_local_env):
     datas.append((_local_env, '.'))
-hiddenimports = ['anyio._backends._asyncio', 'backend.main', 'backend.apis', 'backend.tagger', 'backend.converter', 'backend.setup_binaries']
+hiddenimports = ['anyio._backends._asyncio', 'backend.main', 'backend.apis', 'backend.tagger', 'backend.converter', 'backend.setup_binaries', 'backend.scrapers', 'backend.resolver', 'backend.lyrics_engine']
 datas += collect_data_files('certifi')
 hiddenimports += collect_submodules('uvicorn')
 hiddenimports += collect_submodules('mutagen')
+hiddenimports += collect_submodules('backend.scrapers')
+hiddenimports += collect_submodules('backend.resolver')
 
 
 a = Analysis(
@@ -41,7 +43,7 @@ exe = EXE(
     upx=True,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=True,
+    console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

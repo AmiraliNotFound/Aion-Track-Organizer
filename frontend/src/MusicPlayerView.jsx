@@ -1,0 +1,1150 @@
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import {
+  Music,
+  Play,
+  Pause,
+  FolderOpen,
+  FolderPlus,
+  RefreshCw,
+  Search,
+  Heart,
+  Plus,
+  Trash2,
+  Shuffle,
+  Repeat,
+  ListMusic,
+  Disc,
+  User,
+  Tag,
+  Calendar,
+  Clock,
+  X,
+  Save,
+  Sparkles,
+  ArrowLeft,
+  Globe,
+} from 'lucide-react';
+
+const CATEGORIES = [
+  { id: 'all', label: 'All Songs', icon: Music },
+  { id: 'folder', label: 'Location / Folders', icon: FolderOpen },
+  { id: 'artist', label: 'Artists', icon: User },
+  { id: 'album', label: 'Albums', icon: Disc },
+  { id: 'genre', label: 'Genres', icon: Tag },
+  { id: 'year', label: 'Years', icon: Calendar },
+  { id: 'recent', label: 'Recently Added', icon: Clock },
+  { id: 'favorites', label: 'Favorites', icon: Heart },
+  { id: 'playlist', label: 'Playlists', icon: ListMusic },
+];
+
+export default function MusicPlayerView({
+  apiBase,
+  defaultSourceDir,
+  playingFile,
+  isPlaying,
+  audioCurrentTime,
+  onPlayTrack,
+  onTogglePlayPause,
+  onSeek,
+  playerShuffle,
+  onToggleShuffle,
+  playerRepeat,
+  onCycleRepeat,
+  browseForFolder,
+  showStatus,
+  formatTime,
+  parseLrcText,
+  onSearchArtistOnline,
+}) {
+  // Multi-directory sources
+  const [sourceDirs, setSourceDirs] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('aion_player_dirs') || 'null');
+      if (Array.isArray(saved) && saved.length > 0) return saved;
+    } catch {}
+    return defaultSourceDir ? [defaultSourceDir] : [];
+  });
+
+  const [tracks, setTracks] = useState([]);
+  const [isScanning, setIsScanning] = useState(false);
+  const [activeCategory, setActiveCategory] = useState('all');
+  const [selectedGroup, setSelectedGroup] = useState('');
+  const [albumOriginArtist, setAlbumOriginArtist] = useState('');
+  const [artistSortBy, setArtistSortBy] = useState('name');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortBy, setSortBy] = useState('title');
+
+  // Favorites (set of file_paths)
+  const [favorites, setFavorites] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('aion_player_favorites') || '[]');
+      return Array.isArray(saved) ? saved : [];
+    } catch {
+      return [];
+    }
+  });
+
+  // User Playlists: [{ id, name, tracks: [file_path, ...] }]
+  const [playlists, setPlaylists] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('aion_player_playlists') || '[]');
+      return Array.isArray(saved) ? saved : [];
+    } catch {
+      return [];
+    }
+  });
+  const [newPlaylistName, setNewPlaylistName] = useState('');
+  const [playlistMenuTrack, setPlaylistMenuTrack] = useState(null);
+
+  // Live lyrics lookup for the currently playing song when missing lyrics
+  const [fetchedLyricsMap, setFetchedLyricsMap] = useState({});
+  const [isFindingNowLyrics, setIsFindingNowLyrics] = useState(false);
+  const [isSavingNowLyrics, setIsSavingNowLyrics] = useState(false);
+  const activeLyricRef = useRef(null);
+
+  // Persist source dirs
+  useEffect(() => {
+    try {
+      localStorage.setItem('aion_player_dirs', JSON.stringify(sourceDirs));
+    } catch {}
+  }, [sourceDirs]);
+
+  // Persist favorites
+  useEffect(() => {
+    try {
+      localStorage.setItem('aion_player_favorites', JSON.stringify(favorites));
+    } catch {}
+  }, [favorites]);
+
+  // Load playlists from backend on mount
+  useEffect(() => {
+    fetch(`${apiBase}/player/playlists`)
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.success && Array.isArray(data.playlists) && data.playlists.length > 0) {
+          setPlaylists(data.playlists);
+          try {
+            localStorage.setItem('aion_player_playlists', JSON.stringify(data.playlists));
+          } catch {}
+        }
+      })
+      .catch(() => {});
+  }, [apiBase]);
+
+  const persistPlaylists = (nextList) => {
+    setPlaylists(nextList);
+    try {
+      localStorage.setItem('aion_player_playlists', JSON.stringify(nextList));
+    } catch {}
+    fetch(`${apiBase}/player/playlists`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playlists: nextList }),
+    }).catch(() => {});
+  };
+
+  // Scan all source directories
+  const scanLibrary = async (dirsToScan = sourceDirs) => {
+    if (!dirsToScan || dirsToScan.length === 0) {
+      setTracks([]);
+      return;
+    }
+    setIsScanning(true);
+    try {
+      const res = await fetch(`${apiBase}/player/scan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths: dirsToScan }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setTracks(data.tracks || []);
+      } else {
+        showStatus(data.detail || 'Failed to scan music library', 'error');
+      }
+    } catch {
+      showStatus('Failed to connect to library scanner', 'error');
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  useEffect(() => {
+    scanLibrary(sourceDirs);
+  }, [sourceDirs]);
+
+  const handleAddSourceDir = () => {
+    browseForFolder(sourceDirs[0] || defaultSourceDir, 'Add Music Folder to Player', (chosen) => {
+      if (!chosen) return;
+      const norm = chosen.trim();
+      setSourceDirs((prev) => {
+        if (prev.some((d) => d.toLowerCase() === norm.toLowerCase())) {
+          showStatus('Folder is already in Player sources', 'info');
+          return prev;
+        }
+        showStatus(`Added source folder: ${norm}`, 'success');
+        return [...prev, norm];
+      });
+    });
+  };
+
+  const handleRemoveSourceDir = (dirToRemove) => {
+    setSourceDirs((prev) => prev.filter((d) => d !== dirToRemove));
+  };
+
+  const toggleFavorite = (filePath) => {
+    setFavorites((prev) =>
+      prev.includes(filePath) ? prev.filter((p) => p !== filePath) : [...prev, filePath]
+    );
+  };
+
+  const handleCreatePlaylist = (e) => {
+    e.preventDefault();
+    const name = newPlaylistName.trim();
+    if (!name) return;
+    const id = `pl_${Date.now()}`;
+    const next = [...playlists, { id, name, tracks: [] }];
+    persistPlaylists(next);
+    setNewPlaylistName('');
+    setActiveCategory('playlist');
+    setSelectedGroup(id);
+    showStatus(`Created playlist "${name}"`, 'success');
+  };
+
+  const handleDeletePlaylist = (plId) => {
+    const next = playlists.filter((p) => p.id !== plId);
+    persistPlaylists(next);
+    if (selectedGroup === plId) setSelectedGroup('');
+    showStatus('Playlist deleted', 'info');
+  };
+
+  const toggleTrackInPlaylist = (plId, filePath) => {
+    const next = playlists.map((pl) => {
+      if (pl.id !== plId) return pl;
+      const exists = pl.tracks.includes(filePath);
+      return {
+        ...pl,
+        tracks: exists ? pl.tracks.filter((p) => p !== filePath) : [...pl.tracks, filePath],
+      };
+    });
+    persistPlaylists(next);
+  };
+
+  // Build rich full-screen Artists directory (avatar, song count, album count, genres)
+  const artistsDirectory = useMemo(() => {
+    const map = new Map();
+    for (const t of tracks) {
+      const name = t.tags?.artist || 'Unknown Artist';
+      let entry = map.get(name);
+      if (!entry) {
+        entry = {
+          name,
+          songCount: 0,
+          albums: new Set(),
+          genres: new Set(),
+          coverTrackPath: null,
+        };
+        map.set(name, entry);
+      }
+      entry.songCount += 1;
+      if (t.tags?.album && t.tags.album !== 'Unknown Album') entry.albums.add(t.tags.album);
+      if (t.tags?.genre && t.tags.genre !== 'Unknown Genre') entry.genres.add(t.tags.genre);
+      if (!entry.coverTrackPath && t.tags?.has_cover) entry.coverTrackPath = t.file_path;
+    }
+    let arr = Array.from(map.values()).map((e) => ({
+      name: e.name,
+      songCount: e.songCount,
+      albumCount: e.albums.size,
+      genres: Array.from(e.genres),
+      coverTrackPath: e.coverTrackPath,
+    }));
+    const q = searchQuery.trim().toLowerCase();
+    if (activeCategory === 'artist' && !selectedGroup && q) {
+      arr = arr.filter((a) => a.name.toLowerCase().includes(q));
+    }
+    if (artistSortBy === 'songs') {
+      arr.sort((a, b) => b.songCount - a.songCount || a.name.localeCompare(b.name));
+    } else if (artistSortBy === 'albums') {
+      arr.sort((a, b) => b.albumCount - a.albumCount || a.name.localeCompare(b.name));
+    } else {
+      arr.sort((a, b) => a.name.localeCompare(b.name));
+    }
+    return arr;
+  }, [tracks, activeCategory, selectedGroup, searchQuery, artistSortBy]);
+
+  // Albums for the currently opened Artist Page
+  const selectedArtistAlbums = useMemo(() => {
+    if (activeCategory !== 'artist' || !selectedGroup) return [];
+    const map = new Map();
+    for (const t of tracks) {
+      if ((t.tags?.artist || 'Unknown Artist') !== selectedGroup) continue;
+      const alb = t.tags?.album || 'Unknown Album';
+      let entry = map.get(alb);
+      if (!entry) {
+        entry = { name: alb, year: t.tags?.year || '', count: 0, coverTrackPath: null };
+        map.set(alb, entry);
+      }
+      entry.count += 1;
+      if (!entry.year && t.tags?.year) entry.year = t.tags.year;
+      if (!entry.coverTrackPath && t.tags?.has_cover) entry.coverTrackPath = t.file_path;
+    }
+    return Array.from(map.values()).sort((a, b) => (b.year || '').localeCompare(a.year || '') || a.name.localeCompare(b.name));
+  }, [tracks, activeCategory, selectedGroup]);
+
+  const jumpToAlbumFromArtist = (albumName, artistName = '') => {
+    if (!albumName) return;
+    setAlbumOriginArtist(artistName || (activeCategory === 'artist' ? selectedGroup : ''));
+    setActiveCategory('album');
+    setSelectedGroup(albumName);
+    setSearchQuery('');
+  };
+
+  // Build category groups (Albums, Genres, Folders, Years, Playlists)
+  const categoryGroups = useMemo(() => {
+    if (activeCategory === 'artist') return [];
+    if (activeCategory === 'playlist') {
+      return playlists.map((pl) => ({
+        key: pl.id,
+        label: pl.name,
+        count: pl.tracks.length,
+        isPlaylist: true,
+      }));
+    }
+    if (!['folder', 'album', 'genre', 'year'].includes(activeCategory)) {
+      return [];
+    }
+    const counts = new Map();
+    for (const t of tracks) {
+      let key = '';
+      if (activeCategory === 'folder') key = t.folder_label || t.folder_path;
+      else if (activeCategory === 'album') key = t.tags?.album || 'Unknown Album';
+      else if (activeCategory === 'genre') key = t.tags?.genre || 'Unknown Genre';
+      else if (activeCategory === 'year') key = t.tags?.year || 'Unknown Year';
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    const arr = Array.from(counts.entries()).map(([key, count]) => ({
+      key,
+      label: key,
+      count,
+    }));
+    if (activeCategory === 'year') {
+      arr.sort((a, b) => b.label.localeCompare(a.label));
+    } else {
+      arr.sort((a, b) => a.label.localeCompare(b.label));
+    }
+    return arr;
+  }, [tracks, activeCategory, playlists]);
+
+  const handleSelectCategory = (catId) => {
+    setActiveCategory(catId);
+    setAlbumOriginArtist('');
+    setSearchQuery('');
+    if (catId === 'playlist' && playlists.length > 0) {
+      setSelectedGroup(playlists[0].id);
+    } else {
+      setSelectedGroup('');
+    }
+  };
+
+  // Filtered & sorted tracks
+  const visibleTracks = useMemo(() => {
+    let list = tracks;
+
+    if (activeCategory === 'favorites') {
+      const favSet = new Set(favorites);
+      list = list.filter((t) => favSet.has(t.file_path));
+    } else if (activeCategory === 'playlist') {
+      const pl = playlists.find((p) => p.id === selectedGroup);
+      if (pl) {
+        const trackMap = new Map(tracks.map((t) => [t.file_path, t]));
+        list = pl.tracks.map((p) => trackMap.get(p)).filter(Boolean);
+      } else {
+        list = [];
+      }
+    } else if (selectedGroup) {
+      list = list.filter((t) => {
+        if (activeCategory === 'folder') return (t.folder_label || t.folder_path) === selectedGroup;
+        if (activeCategory === 'artist') return (t.tags?.artist || 'Unknown Artist') === selectedGroup;
+        if (activeCategory === 'album') return (t.tags?.album || 'Unknown Album') === selectedGroup;
+        if (activeCategory === 'genre') return (t.tags?.genre || 'Unknown Genre') === selectedGroup;
+        if (activeCategory === 'year') return (t.tags?.year || 'Unknown Year') === selectedGroup;
+        return true;
+      });
+    }
+
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
+      list = list.filter((t) => {
+        const hay = `${t.tags?.title || ''} ${t.tags?.artist || ''} ${t.tags?.album || ''} ${t.tags?.genre || ''} ${t.folder_label || ''}`.toLowerCase();
+        return hay.includes(q);
+      });
+    }
+
+    const sorted = [...list];
+    if (activeCategory === 'recent' || sortBy === 'recent') {
+      sorted.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+    } else if (sortBy === 'artist') {
+      sorted.sort((a, b) => (a.tags?.artist || '').localeCompare(b.tags?.artist || ''));
+    } else if (sortBy === 'album') {
+      sorted.sort((a, b) => (a.tags?.album || '').localeCompare(b.tags?.album || ''));
+    } else if (sortBy === 'genre') {
+      sorted.sort((a, b) => (a.tags?.genre || '').localeCompare(b.tags?.genre || ''));
+    } else if (sortBy === 'year') {
+      sorted.sort((a, b) => (b.tags?.year || '').localeCompare(a.tags?.year || ''));
+    } else if (activeCategory !== 'playlist') {
+      sorted.sort((a, b) => (a.tags?.title || '').localeCompare(b.tags?.title || ''));
+    }
+    return sorted;
+  }, [tracks, activeCategory, selectedGroup, searchQuery, sortBy, favorites, playlists]);
+
+  // Resolve full track object for currently playing file
+  const nowPlayingTrack = useMemo(() => {
+    if (!playingFile) return null;
+    return tracks.find((t) => t.file_path === playingFile.file_path) || playingFile;
+  }, [playingFile, tracks]);
+
+  // Lyrics for currently playing track (embedded or freshly fetched)
+  const nowSyncedLrc = useMemo(() => {
+    if (!nowPlayingTrack) return '';
+    const fetched = fetchedLyricsMap[nowPlayingTrack.file_path];
+    return fetched?.synced_lyrics || nowPlayingTrack.tags?.synced_lyrics || '';
+  }, [nowPlayingTrack, fetchedLyricsMap]);
+
+  const nowPlainLyrics = useMemo(() => {
+    if (!nowPlayingTrack) return '';
+    const fetched = fetchedLyricsMap[nowPlayingTrack.file_path];
+    return fetched?.plain_lyrics || nowPlayingTrack.tags?.lyrics || '';
+  }, [nowPlayingTrack, fetchedLyricsMap]);
+
+  const parsedNowLyrics = useMemo(() => parseLrcText(nowSyncedLrc), [nowSyncedLrc]);
+
+  const activeLyricIndex = useMemo(() => {
+    if (parsedNowLyrics.length === 0) return -1;
+    let idx = -1;
+    for (let i = 0; i < parsedNowLyrics.length; i++) {
+      if (audioCurrentTime + 0.2 >= parsedNowLyrics[i].seconds) {
+        idx = i;
+      } else {
+        break;
+      }
+    }
+    return idx;
+  }, [parsedNowLyrics, audioCurrentTime]);
+
+  // Smooth auto-scroll to active synced lyric line
+  useEffect(() => {
+    if (activeLyricRef.current) {
+      activeLyricRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [activeLyricIndex]);
+
+  const handleFindNowPlayingLyrics = async () => {
+    if (!nowPlayingTrack) return;
+    setIsFindingNowLyrics(true);
+    try {
+      const res = await fetch(`${apiBase}/lyrics/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_path: nowPlayingTrack.file_path,
+          title: nowPlayingTrack.tags?.title || '',
+          artist: nowPlayingTrack.tags?.artist || '',
+          album: nowPlayingTrack.tags?.album || '',
+          duration: nowPlayingTrack.duration || null,
+          limit: 5,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.candidates?.length > 0) {
+        const best = data.candidates[0];
+        setFetchedLyricsMap((prev) => ({
+          ...prev,
+          [nowPlayingTrack.file_path]: {
+            synced_lyrics: best.synced_lyrics || '',
+            plain_lyrics: best.plain_lyrics || '',
+            source: best.source,
+          },
+        }));
+        showStatus(
+          `Loaded ${best.has_synced ? 'synced LRC' : 'plain'} lyrics from ${best.source}`,
+          'success'
+        );
+      } else {
+        showStatus('No lyrics found for this song.', 'warning');
+      }
+    } catch {
+      showStatus('Failed to search lyrics', 'error');
+    } finally {
+      setIsFindingNowLyrics(false);
+    }
+  };
+
+  const handleSaveFetchedLyricsToFile = async () => {
+    if (!nowPlayingTrack) return;
+    const fetched = fetchedLyricsMap[nowPlayingTrack.file_path];
+    if (!fetched) return;
+    setIsSavingNowLyrics(true);
+    try {
+      const merged = {
+        ...(nowPlayingTrack.tags || {}),
+        lyrics: fetched.plain_lyrics || nowPlayingTrack.tags?.lyrics || '',
+        synced_lyrics: fetched.synced_lyrics || nowPlayingTrack.tags?.synced_lyrics || '',
+      };
+      const res = await fetch(`${apiBase}/write-tags`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_path: nowPlayingTrack.file_path,
+          metadata: merged,
+          cover_url: null,
+          organize: false,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setTracks((prev) =>
+          prev.map((t) =>
+            t.file_path === nowPlayingTrack.file_path
+              ? { ...t, tags: { ...t.tags, lyrics: merged.lyrics, synced_lyrics: merged.synced_lyrics } }
+              : t
+          )
+        );
+        showStatus('Lyrics embedded into audio file!', 'success');
+      } else {
+        showStatus(data.detail || 'Could not embed lyrics (file may be in use)', 'error');
+      }
+    } catch {
+      showStatus('Failed to save lyrics to file', 'error');
+    } finally {
+      setIsSavingNowLyrics(false);
+    }
+  };
+
+  const handlePlayAll = (shuffleStart = false) => {
+    if (visibleTracks.length === 0) return;
+    if (shuffleStart && !playerShuffle) {
+      onToggleShuffle();
+    }
+    const idx = shuffleStart ? Math.floor(Math.random() * visibleTracks.length) : 0;
+    onPlayTrack(visibleTracks[idx], visibleTracks);
+  };
+
+  const coverUrlFor = (track) =>
+    track?.tags?.has_cover && track?.file_path
+      ? `${apiBase}/cover?path=${encodeURIComponent(track.file_path)}`
+      : null;
+
+  const isArtistsDirectoryFullScreen = activeCategory === 'artist' && !selectedGroup;
+  const selectedArtistInfo = useMemo(
+    () => (activeCategory === 'artist' && selectedGroup ? artistsDirectory.find((a) => a.name === selectedGroup) : null),
+    [activeCategory, selectedGroup, artistsDirectory]
+  );
+
+  return (
+    <div className={`music-player-workspace ${isArtistsDirectoryFullScreen ? 'artists-fullscreen' : ''}`}>
+      {/* LEFT SIDEBAR: Source Folders + Categories + Playlists */}
+      <aside className="mp-sidebar">
+        <div className="mp-section">
+          <div className="mp-section-header">
+            <span>Music Sources</span>
+            <div className="flex gap-1">
+              <button
+                type="button"
+                className="btn-xs"
+                onClick={handleAddSourceDir}
+                title="Add another folder to the Music Player library"
+              >
+                <FolderPlus size={12} /> Add
+              </button>
+              <button
+                type="button"
+                className="btn-xs"
+                onClick={() => scanLibrary(sourceDirs)}
+                disabled={isScanning}
+                title="Rescan all source folders"
+              >
+                <RefreshCw size={12} className={isScanning ? 'animate-spin' : ''} />
+              </button>
+            </div>
+          </div>
+          <div className="mp-dir-list">
+            {sourceDirs.length === 0 ? (
+              <span className="text-xxs text-muted">No folders added yet. Click Add.</span>
+            ) : (
+              sourceDirs.map((dir) => (
+                <div key={dir} className="mp-dir-chip" title={dir}>
+                  <FolderOpen size={11} style={{ flexShrink: 0, color: 'var(--accent-cyan)' }} />
+                  <span className="truncate flex-1">{dir.split(/[/\\]/).filter(Boolean).pop() || dir}</span>
+                  <button
+                    type="button"
+                    className="mp-dir-remove"
+                    onClick={() => handleRemoveSourceDir(dir)}
+                    title="Remove folder from player sources"
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+
+        <div className="mp-section">
+          <div className="mp-section-header">
+            <span>Browse By</span>
+            <span className="text-xxs text-muted">{tracks.length} songs</span>
+          </div>
+          <div className="mp-cat-list">
+            {CATEGORIES.map((cat) => {
+              const Icon = cat.icon;
+              const isActive = activeCategory === cat.id;
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  className={`mp-cat-btn ${isActive ? 'active' : ''}`}
+                  onClick={() => handleSelectCategory(cat.id)}
+                >
+                  <Icon size={14} />
+                  <span className="flex-1 text-left">{cat.label}</span>
+                  {cat.id === 'favorites' && favorites.length > 0 && (
+                    <span className="mp-count-pill">{favorites.length}</span>
+                  )}
+                  {cat.id === 'playlist' && playlists.length > 0 && (
+                    <span className="mp-count-pill">{playlists.length}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Quick Create Playlist */}
+        <div className="mp-section">
+          <div className="mp-section-header">
+            <span>New Playlist</span>
+          </div>
+          <form className="flex gap-1" onSubmit={handleCreatePlaylist}>
+            <input
+              type="text"
+              className="detail-input text-xs flex-1"
+              style={{ padding: '0.32rem 0.5rem' }}
+              placeholder="Playlist name..."
+              value={newPlaylistName}
+              onChange={(e) => setNewPlaylistName(e.target.value)}
+            />
+            <button type="submit" className="btn-secondary text-xs" style={{ padding: '0.3rem 0.5rem' }} title="Create playlist">
+              <Plus size={13} />
+            </button>
+          </form>
+        </div>
+      </aside>
+
+      {/* CENTER: Full-Screen Artists Directory OR Artist Page OR Standard Track List */}
+      <div className="mp-center">
+        {isArtistsDirectoryFullScreen ? (
+          <>
+            <div className="mp-toolbar">
+              <span className="text-sm font-semibold text-primary">
+                Artists <span className="mp-count-pill">{artistsDirectory.length}</span>
+              </span>
+              <div className="mp-search-wrap">
+                <Search size={14} className="text-muted" />
+                <input
+                  type="text"
+                  className="mp-search-input"
+                  placeholder="Search artists..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+                {searchQuery && (
+                  <button type="button" className="mp-dir-remove" onClick={() => setSearchQuery('')}>
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+              <select
+                className="detail-input text-xs"
+                style={{ width: 'auto', padding: '0.35rem 0.55rem' }}
+                value={artistSortBy}
+                onChange={(e) => setArtistSortBy(e.target.value)}
+              >
+                <option value="name">Sort: Name (A–Z)</option>
+                <option value="songs">Sort: Most Songs</option>
+                <option value="albums">Sort: Most Albums</option>
+              </select>
+            </div>
+
+            <div className="mp-artists-grid">
+              {isScanning ? (
+                <div className="text-center p-4 text-muted" style={{ gridColumn: '1 / -1' }}>
+                  <RefreshCw size={26} className="animate-spin mx-auto mb-2" />
+                  <p className="text-xs">Scanning your music folders...</p>
+                </div>
+              ) : artistsDirectory.length === 0 ? (
+                <div className="text-center p-4 text-muted" style={{ gridColumn: '1 / -1' }}>
+                  <User size={34} className="mx-auto mb-2 opacity-60" />
+                  <p className="text-xs">No artists found.</p>
+                </div>
+              ) : (
+                artistsDirectory.map((artist) => (
+                  <button
+                    key={artist.name}
+                    type="button"
+                    className="mp-artist-card"
+                    onClick={() => {
+                      setSelectedGroup(artist.name);
+                      setSearchQuery('');
+                    }}
+                  >
+                    <div className="mp-artist-avatar">
+                      {artist.coverTrackPath ? (
+                        <img
+                          src={`${apiBase}/cover?path=${encodeURIComponent(artist.coverTrackPath)}`}
+                          alt=""
+                          loading="lazy"
+                        />
+                      ) : (
+                        <User size={32} className="text-muted" />
+                      )}
+                    </div>
+                    <div className="mp-artist-card-name" title={artist.name}>
+                      {artist.name}
+                    </div>
+                    <div className="mp-artist-card-meta">
+                      {artist.songCount} song{artist.songCount === 1 ? '' : 's'}
+                      {artist.albumCount > 0 ? ` · ${artist.albumCount} album${artist.albumCount === 1 ? '' : 's'}` : ''}
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            {/* Artist Detail Page Header */}
+            {activeCategory === 'artist' && selectedGroup && (
+              <>
+                <div className="mp-artist-page-header">
+                  <button
+                    type="button"
+                    className="btn-xs"
+                    onClick={() => {
+                      setSelectedGroup('');
+                      setSearchQuery('');
+                    }}
+                    title="Back to all artists"
+                  >
+                    <ArrowLeft size={13} /> Artists
+                  </button>
+                  <div className="mp-artist-page-avatar">
+                    {selectedArtistInfo?.coverTrackPath ? (
+                      <img
+                        src={`${apiBase}/cover?path=${encodeURIComponent(selectedArtistInfo.coverTrackPath)}`}
+                        alt=""
+                      />
+                    ) : (
+                      <User size={28} className="text-muted" />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-base font-bold text-primary truncate">{selectedGroup}</div>
+                    <div className="text-xs text-muted truncate">
+                      {visibleTracks.length} song{visibleTracks.length === 1 ? '' : 's'}
+                      {selectedArtistAlbums.length > 0 ? ` · ${selectedArtistAlbums.length} album${selectedArtistAlbums.length === 1 ? '' : 's'}` : ''}
+                      {selectedArtistInfo?.genres?.length > 0 ? ` · ${selectedArtistInfo.genres.slice(0, 3).join(', ')}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex gap-2 flex-shrink-0 flex-wrap">
+                    <button type="button" className="btn-primary text-xs" style={{ padding: '0.38rem 0.7rem' }} onClick={() => handlePlayAll(false)} disabled={visibleTracks.length === 0}>
+                      <Play size={12} /> Play All
+                    </button>
+                    <button type="button" className="btn-secondary text-xs" style={{ padding: '0.38rem 0.65rem' }} onClick={() => handlePlayAll(true)} disabled={visibleTracks.length === 0}>
+                      <Shuffle size={12} /> Shuffle
+                    </button>
+                    {onSearchArtistOnline && selectedGroup !== 'Unknown Artist' && (
+                      <button
+                        type="button"
+                        className="btn-secondary text-xs"
+                        style={{ padding: '0.38rem 0.7rem' }}
+                        onClick={() => onSearchArtistOnline(selectedGroup)}
+                        title={`Search online for songs by ${selectedGroup} in Downloader`}
+                      >
+                        <Globe size={12} /> Search Online
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {selectedArtistAlbums.length > 0 && (
+                  <div className="mp-artist-albums-shelf">
+                    {selectedArtistAlbums.map((alb) => (
+                      <button
+                        key={alb.name}
+                        type="button"
+                        className="mp-album-chip-card"
+                        onClick={() => jumpToAlbumFromArtist(alb.name, selectedGroup)}
+                        title={`Open album "${alb.name}"`}
+                      >
+                        <div className="mp-album-chip-thumb">
+                          {alb.coverTrackPath ? (
+                            <img src={`${apiBase}/cover?path=${encodeURIComponent(alb.coverTrackPath)}`} alt="" loading="lazy" />
+                          ) : (
+                            <Disc size={16} className="text-muted" />
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold truncate">{alb.name}</div>
+                          <div className="text-xxs text-muted">
+                            {alb.year ? `${alb.year} · ` : ''}{alb.count} track{alb.count === 1 ? '' : 's'}
+                          </div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* Back to Artist breadcrumb when jumping from an Artist page into an Album */}
+            {activeCategory === 'album' && albumOriginArtist && (
+              <div className="flex items-center gap-2 mb-2">
+                <button
+                  type="button"
+                  className="btn-xs"
+                  onClick={() => {
+                    setActiveCategory('artist');
+                    setSelectedGroup(albumOriginArtist);
+                    setAlbumOriginArtist('');
+                    setSearchQuery('');
+                  }}
+                >
+                  <ArrowLeft size={12} /> Back to {albumOriginArtist}
+                </button>
+                {selectedGroup && <span className="text-xs font-semibold text-primary truncate">Album: {selectedGroup}</span>}
+              </div>
+            )}
+
+            <div className="mp-toolbar">
+              <div className="mp-search-wrap">
+                <Search size={14} className="text-muted" />
+                <input
+                  type="text"
+                  className="mp-search-input"
+                  placeholder={activeCategory === 'artist' && selectedGroup ? `Filter songs by ${selectedGroup}...` : 'Filter songs, artists, albums, genres, folders...'}
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+                {searchQuery && (
+                  <button type="button" className="mp-dir-remove" onClick={() => setSearchQuery('')}>
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+              <select
+                className="detail-input text-xs"
+                style={{ width: 'auto', padding: '0.35rem 0.55rem' }}
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value)}
+              >
+                <option value="title">Sort: Title / Name</option>
+                <option value="artist">Sort: Artist</option>
+                <option value="album">Sort: Album</option>
+                <option value="genre">Sort: Genre</option>
+                <option value="year">Sort: Year</option>
+                <option value="recent">Sort: Recently Added</option>
+              </select>
+              {!(activeCategory === 'artist' && selectedGroup) && (
+                <>
+                  <button type="button" className="btn-primary text-xs" style={{ padding: '0.38rem 0.7rem' }} onClick={() => handlePlayAll(false)} disabled={visibleTracks.length === 0}>
+                    <Play size={12} /> Play All
+                  </button>
+                  <button type="button" className="btn-secondary text-xs" style={{ padding: '0.38rem 0.65rem' }} onClick={() => handlePlayAll(true)} disabled={visibleTracks.length === 0}>
+                    <Shuffle size={12} /> Shuffle
+                  </button>
+                </>
+              )}
+            </div>
+
+        {/* Category Groups Strip (Folders / Artists / Albums / Genres / Years / Playlists) */}
+        {categoryGroups.length > 0 && (
+          <div className="mp-groups-strip">
+            {activeCategory !== 'playlist' && (
+              <button
+                type="button"
+                className={`mp-group-pill ${selectedGroup === '' ? 'active' : ''}`}
+                onClick={() => setSelectedGroup('')}
+              >
+                All ({tracks.length})
+              </button>
+            )}
+            {categoryGroups.map((g) => (
+              <div key={g.key} className={`mp-group-pill ${selectedGroup === g.key ? 'active' : ''}`}>
+                <button
+                  type="button"
+                  className="mp-group-pill-btn"
+                  onClick={() => setSelectedGroup(g.key)}
+                  title={g.label}
+                >
+                  <span className="truncate" style={{ maxWidth: '180px' }}>{g.label}</span>
+                  <span className="mp-count-pill">{g.count}</span>
+                </button>
+                {g.isPlaylist && (
+                  <button
+                    type="button"
+                    className="mp-dir-remove"
+                    onClick={() => handleDeletePlaylist(g.key)}
+                    title="Delete playlist"
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Track List */}
+        <div className="mp-track-list">
+          {isScanning ? (
+            <div className="text-center p-4 text-muted">
+              <RefreshCw size={26} className="animate-spin mx-auto mb-2" />
+              <p className="text-xs">Scanning your music folders...</p>
+            </div>
+          ) : visibleTracks.length === 0 ? (
+            <div className="text-center p-4 text-muted">
+              <Music size={34} className="mx-auto mb-2 opacity-60" />
+              <p className="text-xs">
+                {activeCategory === 'playlist' && playlists.length === 0
+                  ? 'Create a playlist on the left, then click + on any song to add it.'
+                  : 'No matching tracks in this view.'}
+              </p>
+            </div>
+          ) : (
+            visibleTracks.map((track) => {
+              const isCurrent = playingFile?.file_path === track.file_path;
+              const isFav = favorites.includes(track.file_path);
+              const thumb = coverUrlFor(track);
+              const hasSynced = Boolean(track.tags?.synced_lyrics || fetchedLyricsMap[track.file_path]?.synced_lyrics);
+              return (
+                <div
+                  key={track.file_path}
+                  className={`mp-track-row ${isCurrent ? 'active' : ''}`}
+                  onClick={() => {
+                    if (isCurrent) onTogglePlayPause();
+                    else onPlayTrack(track, visibleTracks);
+                  }}
+                >
+                  <div className="mp-track-thumb">
+                    {thumb ? (
+                      <img src={thumb} alt="" loading="lazy" />
+                    ) : (
+                      <Music size={15} className="text-muted" />
+                    )}
+                    <div className="mp-track-play-overlay">
+                      {isCurrent && isPlaying ? <Pause size={13} /> : <Play size={13} />}
+                    </div>
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="mp-track-title truncate">{track.tags?.title || track.file_name}</div>
+                    <div className="mp-track-sub truncate">
+                      <span>{track.tags?.artist || 'Unknown Artist'}</span>
+                      {track.tags?.album && track.tags.album !== 'Unknown Album' && (
+                        <>
+                          <span> · </span>
+                          <button
+                            type="button"
+                            className="mp-album-inline-link"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              jumpToAlbumFromArtist(track.tags.album, track.tags?.artist || '');
+                            }}
+                            title={`Go to album "${track.tags.album}"`}
+                          >
+                            {track.tags.album}
+                          </button>
+                        </>
+                      )}
+                      {activeCategory === 'folder' && track.folder_label && (
+                        <span> · {track.folder_label}</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="mp-track-meta">
+                    {track.tags?.genre && track.tags.genre !== 'Unknown Genre' && (
+                      <span className="mp-meta-tag">{track.tags.genre}</span>
+                    )}
+                    {hasSynced && <span className="badge badge-lyrics" style={{ fontSize: '0.6rem', padding: '0.1rem 0.35rem' }}>LRC</span>}
+                    <span className="font-mono text-xxs text-muted">{formatTime(track.duration)}</span>
+                  </div>
+                  <div className="mp-track-actions" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      className={`mp-icon-btn ${isFav ? 'fav-active' : ''}`}
+                      onClick={() => toggleFavorite(track.file_path)}
+                      title={isFav ? 'Remove from Favorites' : 'Add to Favorites'}
+                    >
+                      <Heart size={13} fill={isFav ? 'currentColor' : 'none'} />
+                    </button>
+                    <div style={{ position: 'relative' }}>
+                      <button
+                        type="button"
+                        className="mp-icon-btn"
+                        onClick={() =>
+                          setPlaylistMenuTrack(playlistMenuTrack === track.file_path ? null : track.file_path)
+                        }
+                        title="Add / remove from playlist"
+                      >
+                        <ListMusic size={13} />
+                      </button>
+                      {playlistMenuTrack === track.file_path && (
+                        <div className="mp-playlist-popover">
+                          <div className="text-xxs font-semibold text-muted mb-1">Add to Playlist</div>
+                          {playlists.length === 0 ? (
+                            <div className="text-xxs text-muted">No playlists yet.</div>
+                          ) : (
+                            playlists.map((pl) => {
+                              const inPl = pl.tracks.includes(track.file_path);
+                              return (
+                                <label key={pl.id} className="mp-popover-item">
+                                  <input
+                                    type="checkbox"
+                                    checked={inPl}
+                                    onChange={() => toggleTrackInPlaylist(pl.id, track.file_path)}
+                                  />
+                                  <span className="truncate">{pl.name}</span>
+                                </label>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+          </>
+        )}
+      </div>
+
+      {/* RIGHT PANE: Now Playing + Live Synced Lyrics (hidden on full-screen Artists directory) */}
+      {!isArtistsDirectoryFullScreen && (
+      <aside className="mp-now-playing">
+        {!nowPlayingTrack ? (
+          <div className="mp-empty-now">
+            <Music size={42} className="opacity-50 mb-2" />
+            <p className="text-sm font-semibold">Nothing Playing</p>
+            <p className="text-xs text-muted">Select any song to play and view live synced lyrics.</p>
+          </div>
+        ) : (
+          <>
+            <div className="mp-np-header">
+              <div className="mp-np-cover">
+                {coverUrlFor(nowPlayingTrack) ? (
+                  <img src={coverUrlFor(nowPlayingTrack)} alt="Album Art" />
+                ) : (
+                  <Music size={34} className="text-muted" />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="mp-np-title truncate">{nowPlayingTrack.tags?.title || nowPlayingTrack.file_name}</div>
+                <div className="mp-np-artist truncate">{nowPlayingTrack.tags?.artist || 'Unknown Artist'}</div>
+                <div className="text-xxs text-muted truncate">
+                  {[nowPlayingTrack.tags?.album, nowPlayingTrack.tags?.year, nowPlayingTrack.tags?.genre]
+                    .filter((x) => x && x !== 'Unknown Album' && x !== 'Unknown Genre')
+                    .join(' · ')}
+                </div>
+                <div className="flex items-center gap-1 mt-2">
+                  <button
+                    type="button"
+                    className={`btn-xs ${playerShuffle ? 'active-mode' : ''}`}
+                    onClick={onToggleShuffle}
+                    title="Toggle Shuffle"
+                  >
+                    <Shuffle size={11} /> {playerShuffle ? 'Shuffle On' : 'Shuffle'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn-xs ${playerRepeat !== 'off' ? 'active-mode' : ''}`}
+                    onClick={onCycleRepeat}
+                    title="Cycle Repeat Mode (Off / All / One)"
+                  >
+                    <Repeat size={11} /> {playerRepeat === 'off' ? 'Repeat Off' : playerRepeat === 'all' ? 'Repeat All' : 'Repeat 1'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="mp-lyrics-card">
+              <div className="mp-section-header" style={{ marginBottom: '0.45rem' }}>
+                <span>{parsedNowLyrics.length > 0 ? 'Synced Lyrics' : 'Lyrics'}</span>
+                <div className="flex items-center gap-1">
+                  {fetchedLyricsMap[nowPlayingTrack.file_path] && (
+                    <button
+                      type="button"
+                      className="btn-xs"
+                      disabled={isSavingNowLyrics}
+                      onClick={handleSaveFetchedLyricsToFile}
+                      title="Embed these fetched lyrics into the audio file"
+                    >
+                      <Save size={11} /> {isSavingNowLyrics ? 'Saving...' : 'Save to File'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-xs"
+                    disabled={isFindingNowLyrics}
+                    onClick={handleFindNowPlayingLyrics}
+                    title="Search synced lyrics online for this track"
+                  >
+                    {isFindingNowLyrics ? <RefreshCw size={11} className="animate-spin" /> : <Sparkles size={11} />}
+                    {isFindingNowLyrics ? 'Finding...' : 'Find Lyrics'}
+                  </button>
+                </div>
+              </div>
+
+              {parsedNowLyrics.length > 0 ? (
+                <div className="mp-synced-lyrics-scroll">
+                  {parsedNowLyrics.map((line, idx) => {
+                    const isActive = idx === activeLyricIndex;
+                    const isPast = activeLyricIndex >= 0 && idx < activeLyricIndex;
+                    return (
+                      <button
+                        key={idx}
+                        ref={isActive ? activeLyricRef : null}
+                        type="button"
+                        className={`mp-lyric-line ${isActive ? 'active' : ''} ${isPast ? 'past' : ''}`}
+                        onClick={() => onSeek(line.seconds)}
+                        title={`Jump to ${line.time}`}
+                      >
+                        {line.text || '♪'}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : nowPlainLyrics ? (
+                <div className="mp-plain-lyrics-scroll">{nowPlainLyrics}</div>
+              ) : (
+                <div className="mp-empty-lyrics">
+                  <p className="text-xs text-muted">No embedded lyrics for this song yet.</p>
+                  <button
+                    type="button"
+                    className="btn-secondary text-xs mt-2"
+                    disabled={isFindingNowLyrics}
+                    onClick={handleFindNowPlayingLyrics}
+                  >
+                    <Sparkles size={12} /> Find Synced Lyrics
+                  </button>
+                </div>
+              )}
+            </div>
+          </>
+        )}
+      </aside>
+      )}
+    </div>
+  );
+}

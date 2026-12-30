@@ -409,5 +409,186 @@ class TestAudioBackend(unittest.TestCase):
         self.assertNotIn("example.com", tags["album"])
         self.assertNotIn("spam.ir", tags["lyrics"])
 
+    def test_11_gemini_parsing_sanitization_and_identify_flow(self):
+        """Verify resilient Gemini JSON parsing, null/handle sanitization, title case preservation, and identify integration."""
+        from unittest.mock import patch
+        from backend.apis import (
+            _parse_gemini_json_object,
+            _sanitize_gemini_metadata,
+            standardize_title_case,
+            gemini_final_aggregator,
+        )
+
+        # Markdown-fenced JSON & single-element list unwrapping
+        fenced = '```json\n[{"title": "Tazegia", "artist": "Sami Beigi", "year": null}]\n```'
+        parsed = _parse_gemini_json_object(fenced)
+        self.assertEqual(parsed["title"], "Tazegia")
+        self.assertEqual(parsed["artist"], "Sami Beigi")
+
+        # Sanitization strips None/"None"/"N/A", Telegram handles, domains, and bad URLs
+        cleaned = _sanitize_gemini_metadata({
+            "title": "Khaab @RapRelease [Music-fa.com]",
+            "artist": "Hoomaan",
+            "album": "None",
+            "year": None,
+            "genre": "N/A",
+            "track_number": "04 / 12",
+            "cover_url": "not-a-url",
+        })
+        self.assertEqual(cleaned.get("title"), "Khaab")
+        self.assertEqual(cleaned.get("artist"), "Hoomaan")
+        self.assertNotIn("album", cleaned)
+        self.assertNotIn("year", cleaned)
+        self.assertNotIn("genre", cleaned)
+        self.assertEqual(cleaned.get("track_number"), "04/12")
+        self.assertNotIn("cover_url", cleaned)
+
+        # Title case preserves parentheses and acronyms
+        self.assertEqual(standardize_title_case("black sun (remastered)"), "Black Sun (Remastered)")
+        self.assertEqual(standardize_title_case("TM bax - EDM & R&B"), "TM Bax - EDM & R&B")
+
+        # gemini_final_aggregator rejects hallucinated cover_url not present in harvested sources
+        with patch("backend.apis._invoke_gemini_json") as mock_invoke:
+            mock_invoke.return_value = (
+                {
+                    "title": "Tazegia",
+                    "artist": "Sami Beigi",
+                    "album": "Tazegia - Single",
+                    "year": "2018",
+                    "genre": "Persian Pop",
+                    "cover_url": "https://hallucinated.example.com/fake.jpg",
+                },
+                "models/gemini-flash-lite-latest",
+                None,
+            )
+            agg_meta, agg_err = gemini_final_aggregator(
+                {},
+                ["gemini_referee"],
+                file_context={"filename": "04 - Sami Beigi - Tazegia.mp3"},
+            )
+            self.assertIsNone(agg_err)
+            self.assertEqual(agg_meta["artist"], "Sami Beigi")
+            self.assertNotIn("cover_url", agg_meta)
+
+        # /api/identify pre-extracts messy filenames via Gemini and never writes literal "None"
+        gem_dir = os.path.join(TEST_DIR, "gemini_identify_test")
+        os.makedirs(gem_dir, exist_ok=True)
+        messy_wav = os.path.join(gem_dir, "@RapRelease - Khaab - Hoomaan (320).wav")
+        create_mock_wav(messy_wav)
+
+        client = TestClient(app)
+        with patch("backend.main.gemini_extract_metadata") as mock_extract:
+            mock_extract.return_value = (
+                {
+                    "title": "Khaab",
+                    "artist": "Hoomaan",
+                    "album": "Khaab - Single",
+                    "album_artist": "Hoomaan",
+                    "year": "2023",
+                    "genre": "Persian Rap",
+                },
+                None,
+            )
+            resp = client.post("/api/identify", json={
+                "file_path": messy_wav,
+                "pipeline": ["gemini_referee"],
+                "skip_acoustid": True,
+                "use_gemini_final": False,
+            })
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertTrue(data["success"])
+            self.assertEqual(data["metadata"]["title"], "Khaab")
+            self.assertEqual(data["metadata"]["artist"], "Hoomaan")
+            self.assertEqual(data["metadata"]["album"], "Khaab - Single")
+            self.assertEqual(data["metadata"]["year"], "2023")
+            self.assertIn("Gemini AI", data["metadata"]["sources_used"])
+            self.assertNotEqual(data["metadata"].get("year"), "None")
+
+    def test_12_full_frame_link_detection_and_purge(self):
+        """Verify links/domains/handles are detected and purged from ALL metadata frames (W*, COMM, TXXX, TPUB, USLT) and filenames."""
+        from mutagen.wave import WAVE
+        from mutagen.id3 import TIT2, TPE1, COMM, WXXX, WOAR, TPUB, TCOP, TXXX, USLT, Encoding
+        from backend.apis import strip_links_and_domains, contains_links_or_domains
+        from backend.tagger import find_links_in_file_tags
+
+        # Verify emails, handles, punctuation-adjacent domains are stripped, while normal song names survive
+        self.assertEqual(strip_links_and_domains("Song info@music-fa.com @RapRelease"), "Song")
+        self.assertEqual(strip_links_and_domains("دانلود از:Nex1Music.ir - Track"), "دانلود از - Track")
+        self.assertEqual(strip_links_and_domains("Khastam.mp3"), "Khastam.mp3")
+        self.assertTrue(contains_links_or_domains("Visit t.me/mychannel"))
+        self.assertTrue(contains_links_or_domains("admin@site.ir"))
+        self.assertFalse(contains_links_or_domains("Pink Floyd - Comfortably Numb"))
+
+        # Create a WAV with links planted in every kind of ID3 frame
+        link_dir = os.path.join(TEST_DIR, "link_purge_test")
+        os.makedirs(link_dir, exist_ok=True)
+        dirty_wav = os.path.join(link_dir, "My Song [Music-fa.com] @RapRelease.wav")
+        create_mock_wav(dirty_wav)
+
+        audio = WAVE(dirty_wav)
+        audio.add_tags()
+        audio.tags["TIT2"] = TIT2(encoding=Encoding.UTF8, text=["My Song (Nex1Music.ir)"])
+        audio.tags["TPE1"] = TPE1(encoding=Encoding.UTF8, text=["Great Artist - www.site.com"])
+        audio.tags["COMM"] = COMM(encoding=Encoding.UTF8, lang="eng", desc="", text=["Downloaded from https://music-fa.com"])
+        audio.tags["WXXX"] = WXXX(encoding=Encoding.UTF8, desc="Website", url="https://nex1music.ir")
+        audio.tags["WOAR"] = WOAR(url="https://radiojavan.com/artist")
+        audio.tags["TPUB"] = TPUB(encoding=Encoding.UTF8, text=["UpMusics.com"])
+        audio.tags["TCOP"] = TCOP(encoding=Encoding.UTF8, text=["Copyright info@spam.ir"])
+        audio.tags["TXXX:Website"] = TXXX(encoding=Encoding.UTF8, desc="Website", text=["https://example.org"])
+        audio.tags["USLT"] = USLT(encoding=Encoding.UTF8, lang="eng", desc="", text="@RapRelease\nReal lyric line\nhttps://t.me/spam")
+        audio.save()
+
+        # Verify scan detects links across frames and filename
+        client = TestClient(app)
+        scan_resp = client.get("/api/scan", params={"path": link_dir})
+        self.assertEqual(scan_resp.status_code, 200)
+        scanned = scan_resp.json()["files"][0]
+        self.assertTrue(scanned["has_links"])
+        for expected_frame in ("WXXX", "WOAR", "COMM", "TPUB", "USLT", "filename"):
+            self.assertIn(expected_frame, scanned["link_fields"])
+
+        # Run /api/clean-links
+        clean_resp = client.post("/api/clean-links", json={"file_paths": [dirty_wav], "clean_filenames": True})
+        self.assertEqual(clean_resp.status_code, 200)
+        cdata = clean_resp.json()
+        self.assertTrue(cdata["success"])
+        self.assertEqual(cdata["cleaned"], 1)
+        saved_path = cdata["results"][0]["saved_path"]
+        self.assertTrue(os.path.exists(saved_path))
+        self.assertEqual(os.path.basename(saved_path), "My Song.wav")
+
+        # Verify ZERO links remain in any frame
+        self.assertEqual(find_links_in_file_tags(saved_path), [])
+        reloaded = WAVE(saved_path)
+        self.assertFalse(any(k.startswith("W") for k in reloaded.tags.keys()))
+        self.assertNotIn("TPUB", reloaded.tags)
+        self.assertNotIn("TXXX:Website", reloaded.tags)
+        self.assertEqual(str(reloaded.tags["TIT2"]), "My Song")
+        self.assertEqual(str(reloaded.tags["TPE1"]), "Great Artist")
+        uslt = [f for f in reloaded.tags.values() if isinstance(f, USLT)][0]
+        self.assertEqual(uslt.text, "Real lyric line")
+
+    def test_13_browse_folder_endpoint(self):
+        """Verify /api/browse-folder returns selected directory or cancelled state."""
+        from unittest.mock import patch
+        client = TestClient(app)
+
+        with patch("backend.main._open_native_folder_dialog", return_value=TEST_DIR):
+            resp = client.post("/api/browse-folder", json={"initial_dir": TEST_DIR, "title": "Pick Folder"})
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertTrue(data["success"])
+            self.assertEqual(data["path"], TEST_DIR)
+            self.assertFalse(data["cancelled"])
+
+        with patch("backend.main._open_native_folder_dialog", return_value=None):
+            resp = client.post("/api/browse-folder", json={})
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertTrue(data["success"])
+            self.assertIsNone(data["path"])
+            self.assertTrue(data["cancelled"])
+
 if __name__ == "__main__":
     unittest.main()

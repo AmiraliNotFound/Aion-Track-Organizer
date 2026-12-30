@@ -30,6 +30,27 @@ backend/.env.*
 # Application Cache / Binaries
 backend/bin/
 backend/tests/test_audio/
+build/
+
+# Personal / User-Specific Profiles, Playlists, Logs & Local Sorter Scripts
+taste_profile.json
+playlists.json
+*.m3u
+*.m3u8
+*.pls
+logs/
+*.log
+*.exe
+*.mp3
+*.flac
+*.m4a
+*.wav
+*.ogg
+*.lrc
+add_new_songs.py
+bulk_migrate_unify_sort.py
+smart_playlist_sorter.py
+gemini_folder_sorter.py
 
 # System
 Thumbs.db

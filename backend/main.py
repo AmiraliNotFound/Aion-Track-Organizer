@@ -5,17 +5,34 @@ import re
 import shutil
 import uuid
 import hashlib
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from typing import Optional, Dict, Any
 from contextlib import asynccontextmanager
 
 from backend.setup_binaries import download_fpcalc
-from backend.tagger import read_tags, write_tags
+from backend.tagger import read_tags, write_tags, extract_cover, find_links_in_file_tags, purge_links_from_file_tags
 from backend.converter import transcode_audio
+from backend.scrapers import (
+    list_providers as list_scraper_providers,
+    get_provider as get_scraper_provider,
+    search_all_active_providers,
+    resolve_artist_name,
+    download_scraped_track,
+    annotate_existing_in_library,
+    encode_media_url,
+    DEFAULT_HEADERS as SCRAPER_HEADERS,
+)
+from backend.resolver import resolve_official_metadata, OFFICIAL_SOURCES
+from backend.lyrics_engine import (
+    search_lyrics_candidates,
+    shift_lrc_timestamps,
+    lrc_to_plain,
+    export_lrc_sidecar,
+)
 from backend.apis import (
     generate_fingerprint,
     lookup_acoustid,
@@ -38,7 +55,10 @@ from backend.apis import (
     gemini_final_aggregator,
     DEFAULT_GEMINI_MODELS,
     strip_links_and_domains,
+    contains_links_or_domains,
     persian_to_english,
+    is_valid_key,
+    _extract_gemini_response_text,
 )
 
 # --- STARTUP LIFESPAN ---
@@ -87,6 +107,25 @@ class IdentifyRequest(BaseModel):
     use_gemini_final: Optional[bool] = False
     metadata_hints: Optional[Dict[str, Any]] = None
     skip_acoustid: Optional[bool] = False
+    resolver_mode: Optional[str] = "official"  # "official" (default) or "pipeline"
+    fallback_to_pipeline: Optional[bool] = True
+    fix_metadata: Optional[bool] = True
+    fix_cover: Optional[bool] = True
+    fix_lyrics: Optional[bool] = True
+
+class ResolveAndEmbedRequest(BaseModel):
+    file_paths: list[str]
+    resolver_mode: Optional[str] = "official"
+    fallback_to_pipeline: Optional[bool] = True
+    min_confidence: Optional[float] = 55.0
+    organize: Optional[bool] = False
+    organize_pattern: Optional[str] = "{artist}/{album} ({year})/{track_number:02d} - {title}"
+    output_directory: Optional[str] = None
+    pipeline: Optional[list[str]] = None
+    use_gemini_final: Optional[bool] = False
+    fix_metadata: Optional[bool] = True
+    fix_cover: Optional[bool] = True
+    fix_lyrics: Optional[bool] = True
 
 class TagWriteRequest(BaseModel):
     file_path: str
@@ -121,6 +160,58 @@ class DeleteFilesRequest(BaseModel):
 
 class FindDuplicatesRequest(BaseModel):
     file_paths: list[str]
+
+class CleanLinksRequest(BaseModel):
+    file_paths: list[str]
+    clean_filenames: Optional[bool] = True
+
+class BrowseFolderRequest(BaseModel):
+    initial_dir: Optional[str] = None
+    title: Optional[str] = "Select Music Folder"
+
+class PlayerScanRequest(BaseModel):
+    paths: list[str]
+
+class PlayerPlaylistsRequest(BaseModel):
+    playlists: list[Dict[str, Any]]
+
+
+class LyricsSearchRequest(BaseModel):
+    file_path: Optional[str] = None
+    title: Optional[str] = ""
+    artist: Optional[str] = ""
+    album: Optional[str] = ""
+    duration: Optional[float] = None
+    query: Optional[str] = ""
+    limit: Optional[int] = 8
+
+class LyricsShiftRequest(BaseModel):
+    synced_lyrics: str
+    offset_ms: int
+
+class LyricsExportRequest(BaseModel):
+    file_path: str
+    synced_lyrics: str
+
+
+class DownloaderSearchRequest(BaseModel):
+    query: str
+    provider: Optional[str] = "all"
+    search_mode: Optional[str] = "artist"
+    limit: Optional[int] = 50
+    include_remixes: Optional[bool] = True
+    output_dir: Optional[str] = None
+    check_library: Optional[bool] = True
+    library_dir: Optional[str] = None
+
+class DownloaderDownloadRequest(BaseModel):
+    url: str
+    artist: Optional[str] = ""
+    title: str
+    output_dir: Optional[str] = None
+    cover_url: Optional[str] = None
+    clean_tags: Optional[bool] = True
+    referer: Optional[str] = None
 
 
 # --- FILENAME SANITIZATION FOR WINDOWS ---
@@ -225,6 +316,12 @@ def scan_directory(path: str = Query(..., description="Absolute path of the dire
                     full_path = os.path.join(root, file)
                     stats = os.stat(full_path)
                     
+                    # Inspect raw file tags + filename for links/domains before standardization
+                    link_fields = find_links_in_file_tags(full_path)
+                    stem_name = os.path.splitext(file)[0]
+                    if contains_links_or_domains(stem_name) and "filename" not in link_fields:
+                        link_fields.append("filename")
+
                     # Read current tag metadata
                     tags = standardize_metadata(read_tags(full_path))
                     
@@ -234,6 +331,8 @@ def scan_directory(path: str = Query(..., description="Absolute path of the dire
                         "file_size_mb": round(stats.st_size / (1024 * 1024), 2),
                         "mtime": stats.st_mtime,
                         "format": ext[1:].upper(),
+                        "has_links": len(link_fields) > 0,
+                        "link_fields": link_fields,
                         "tags": tags
                     })
         return {"success": True, "files": files_list}
@@ -241,8 +340,38 @@ def scan_directory(path: str = Query(..., description="Absolute path of the dire
         raise HTTPException(status_code=500, detail=f"Failed to scan directory: {str(e)}")
 
 
+def _add_source(sources_used: list[str], name: str) -> None:
+    if name and name not in sources_used:
+        sources_used.append(name)
+
+
+def _looks_messy_metadata(meta: dict, file_name: str) -> bool:
+    """Returns True if metadata is missing core fields or contains download/Telegram spam."""
+    title = str(meta.get("title") or "").strip()
+    artist = str(meta.get("artist") or "").strip()
+    album = str(meta.get("album") or "").strip()
+    stem = os.path.splitext(file_name)[0].strip()
+
+    if not artist or not title:
+        return True
+    # Raw filename still sitting in title without a separate artist
+    if title == stem and (" - " in stem or "_" in stem):
+        return True
+
+    combined = f"{title} {artist} {album}"
+    if re.search(r'@[A-Za-z0-9_]{3,}|https?://|www\.|\.(?:com|ir|net|org)\b|\b(?:128|256|320)\s*(?:kbps)?\b|upmusics|music-?fa|nex1music|radiojavan', combined, re.IGNORECASE):
+        return True
+    return False
+
+
 def update_meta(proposed, field_sources, pipeline, step_name, key, value):
-    if not value:
+    if value is None:
+        return
+    if isinstance(value, str):
+        value = value.strip()
+        if not value or value.lower() in {"none", "null", "n/a"}:
+            return
+    elif not value:
         return
     
     # Allow step to update its own previous values
@@ -266,6 +395,11 @@ def update_meta(proposed, field_sources, pipeline, step_name, key, value):
     if old_step in ["gemini_referee", "gemini_final_aggregator"]:
         # Do not let raw APIs overwrite a referee's correction
         return
+    if old_step == "gemini_extract":
+        # Authoritative database APIs can refine initial Gemini filename extraction
+        proposed[key] = value
+        field_sources[key] = step_name
+        return
 
     try:
         old_idx = pipeline.index(old_step)
@@ -285,14 +419,54 @@ def update_meta_dict(proposed, field_sources, pipeline, step_name, data):
             update_meta(proposed, field_sources, pipeline, step_name, k, v)
 
 
+_METADATA_TEXT_KEYS = (
+    "title", "artist", "album", "album_artist", "year",
+    "track_number", "disc_number", "genre", "bpm", "key",
+)
+
+
+def _filter_resolved_by_options(
+    existing_tags: Dict[str, Any],
+    proposed: Dict[str, Any],
+    fix_metadata: bool,
+    fix_cover: bool,
+    fix_lyrics: bool,
+) -> Dict[str, Any]:
+    """
+    Ensures unchecked fix categories preserve the file's existing values untouched.
+    """
+    out = dict(proposed)
+    if not fix_metadata:
+        for k in _METADATA_TEXT_KEYS:
+            out[k] = existing_tags.get(k, "") or ""
+    if not fix_cover:
+        out["cover_url"] = ""
+    if not fix_lyrics:
+        out["lyrics"] = existing_tags.get("lyrics", "") or ""
+        out["synced_lyrics"] = existing_tags.get("synced_lyrics", "") or ""
+    return out
+
+
 @app.post("/api/identify")
 def identify_track(req: IdentifyRequest):
     """
-    Executes Multi-Source Tiered Consensus Engine based on user-defined pipeline.
+    Resolves track metadata, cover photo, and/or lyrics according to
+    fix_metadata / fix_cover / fix_lyrics checkboxes.
+    Default mode ('official'): searches official music websites (Apple Music, Deezer,
+    MusicBrainz, Discogs, LRCLIB + Persian catalog fallback) using the file's existing
+    metadata & exact duration to determine the exact song.
+    Optional fallback or 'pipeline' mode: runs the legacy multi-API + Gemini pipeline.
     """
     file_path = req.file_path
     if not os.path.exists(file_path):
         raise HTTPException(status_code=400, detail="File does not exist")
+
+    fix_metadata = True if req.fix_metadata is None else bool(req.fix_metadata)
+    fix_cover = True if req.fix_cover is None else bool(req.fix_cover)
+    fix_lyrics = True if req.fix_lyrics is None else bool(req.fix_lyrics)
+
+    if not (fix_metadata or fix_cover or fix_lyrics):
+        raise HTTPException(status_code=400, detail="Select at least one option (Metadata, Cover Photo, or Lyrics).")
 
     existing_tags = read_tags(file_path) or {}
     if req.metadata_hints:
@@ -300,6 +474,78 @@ def identify_track(req: IdentifyRequest):
             hint_val = req.metadata_hints.get(hint_key)
             if hint_val is not None and str(hint_val).strip():
                 existing_tags[hint_key] = str(hint_val).strip()
+
+    # Fast path: Lyrics-only mode (preserve all existing metadata & cover photo untouched)
+    if fix_lyrics and not fix_metadata and not fix_cover:
+        from backend.resolver.normalizer import extract_file_clues
+        clues = extract_file_clues(
+            file_path=file_path,
+            existing_tags=existing_tags,
+            manual_query=req.query,
+            metadata_hints=req.metadata_hints,
+        )
+        cands = search_lyrics_candidates(
+            title=clues.get("title", ""),
+            artist=clues.get("artist", ""),
+            album=clues.get("album", ""),
+            duration=clues.get("duration"),
+            file_path=file_path,
+            query=clues.get("manual_query", ""),
+            limit=5,
+        )
+        if not cands:
+            return {
+                "success": False,
+                "detail": "No matching lyrics found for this track.",
+                "resolver_mode": "lyrics_only",
+            }
+        best = cands[0]
+        lyrics_meta = dict(existing_tags)
+        lyrics_meta["cover_url"] = ""
+        if best.get("synced_lyrics"):
+            lyrics_meta["synced_lyrics"] = best["synced_lyrics"]
+        if best.get("plain_lyrics"):
+            lyrics_meta["lyrics"] = best["plain_lyrics"]
+        lyrics_meta["sources_used"] = [best["source"]]
+        lyrics_meta["confidence"] = best.get("score", 80.0)
+        lyrics_meta["match_reasons"] = [
+            f"{'Synced LRC' if best.get('has_synced') else 'Plain'} lyrics from {best['source']}"
+            + (f" (±{best['duration_diff']}s)" if best.get("duration_diff") is not None else "")
+        ]
+        return {
+            "success": True,
+            "metadata": lyrics_meta,
+            "confidence": best.get("score", 80.0),
+            "sources_used": [best["source"]],
+            "match_reasons": lyrics_meta["match_reasons"],
+            "resolver_mode": "lyrics_only",
+        }
+
+    resolver_mode = (req.resolver_mode or "official").strip().lower()
+    if resolver_mode != "pipeline":
+        official_res = resolve_official_metadata(
+            file_path=file_path,
+            manual_query=req.query,
+            metadata_hints=req.metadata_hints,
+            include_lyrics=fix_lyrics,
+            allow_persian_fallback=True,
+        )
+        if official_res.get("success") and official_res.get("confidence", 0) >= 45.0:
+            official_res["metadata"] = _filter_resolved_by_options(
+                existing_tags,
+                official_res["metadata"],
+                fix_metadata=fix_metadata,
+                fix_cover=fix_cover,
+                fix_lyrics=fix_lyrics,
+            )
+            return official_res
+        if not req.fallback_to_pipeline:
+            return {
+                "success": False,
+                "detail": official_res.get("error") or "No confident match found on official websites.",
+                "resolver_mode": "official",
+                "candidates": official_res.get("candidates", []),
+            }
 
     file_name = os.path.basename(file_path)
     folder_name = os.path.basename(os.path.dirname(file_path))
@@ -312,16 +558,16 @@ def identify_track(req: IdentifyRequest):
     field_sources = {} # Tracks which step set which field to enforce priority
 
     proposed_metadata = {
-        "title": existing_tags.get("title") or os.path.splitext(file_name)[0],
-        "artist": existing_tags.get("artist") or "",
-        "album": existing_tags.get("album") or "",
-        "album_artist": existing_tags.get("album_artist") or "",
+        "title": strip_links_and_domains(existing_tags.get("title") or os.path.splitext(file_name)[0]),
+        "artist": strip_links_and_domains(existing_tags.get("artist") or ""),
+        "album": strip_links_and_domains(existing_tags.get("album") or ""),
+        "album_artist": strip_links_and_domains(existing_tags.get("album_artist") or ""),
         "year": existing_tags.get("year") or "",
         "track_number": existing_tags.get("track_number") or "",
         "disc_number": existing_tags.get("disc_number") or "1",
-        "genre": existing_tags.get("genre") or "",
-        "lyrics": existing_tags.get("lyrics") or "",
-        "synced_lyrics": existing_tags.get("synced_lyrics") or "",
+        "genre": strip_links_and_domains(existing_tags.get("genre") or ""),
+        "lyrics": strip_links_and_domains(existing_tags.get("lyrics") or "", preserve_newlines=True),
+        "synced_lyrics": strip_links_and_domains(existing_tags.get("synced_lyrics") or "", preserve_newlines=True),
         "bpm": existing_tags.get("bpm") or "",
         "key": existing_tags.get("key") or "",
         "mbid": "",
@@ -338,8 +584,9 @@ def identify_track(req: IdentifyRequest):
 
     found_via_fingerprint = False
     fingerprint_data = None
+    manual_query = (req.query or "").strip()
     
-    if "acoustid" in pipeline and not req.skip_acoustid:
+    if "acoustid" in pipeline and not req.skip_acoustid and not manual_query:
         print(" [PIPELINE STEP: AcoustID & Waveform Fingerprinting]")
         f_data, err = generate_fingerprint(file_path)
         if f_data:
@@ -356,8 +603,8 @@ def identify_track(req: IdentifyRequest):
                 if mb_rec:
                     update_meta_dict(proposed_metadata, field_sources, pipeline, "acoustid", mb_rec)
                     found_via_fingerprint = True
-                    sources_used.append("AcoustID")
-                    sources_used.append("MusicBrainz")
+                    _add_source(sources_used, "AcoustID")
+                    _add_source(sources_used, "MusicBrainz")
                     harvested["musicbrainz"] = mb_rec
                     print(f"   ↳ MusicBrainz Details: Album='{mb_rec.get('album')}', Artist='{mb_rec.get('artist')}'")
             else:
@@ -365,17 +612,39 @@ def identify_track(req: IdentifyRequest):
         else:
             print(f"   ↳ Fingerprint generation skipped/failed: {err}")
 
+    # Pre-enrichment Gemini identification: when fingerprint didn't match and tags are missing/messy
+    # (or user provided a manual search query), use Gemini to parse clean Artist/Title/Album first
+    # so downstream APIs (iTunes, MusicBrainz, Spotify, LRCLIB, etc.) can actually find the track.
+    gemini_enabled = ("gemini_referee" in pipeline) or bool(use_gemini_final)
+    gemini_extracted_initially = False
+    if not found_via_fingerprint and gemini_enabled and (manual_query or _looks_messy_metadata(proposed_metadata, file_name)):
+        print(" [PIPELINE STEP: Gemini AI Pre-Extraction]")
+        extracted, extract_err = gemini_extract_metadata(
+            file_name,
+            folder_name,
+            existing_tags,
+            fallback_models=GEMINI_MODELS_FALLBACK_LIST,
+            manual_query=manual_query,
+        )
+        if extracted:
+            gemini_extracted_initially = True
+            _add_source(sources_used, "Gemini AI")
+            harvested["gemini_extract"] = extracted
+            update_meta_dict(proposed_metadata, field_sources, pipeline, "gemini_extract", extracted)
+            print(f"   ↳ Gemini Extracted: Artist='{extracted.get('artist')}', Title='{extracted.get('title')}', Album='{extracted.get('album')}'")
+        else:
+            print(f"   ↳ Gemini Pre-Extraction skipped/failed: {extract_err}")
+
     if "musicbrainz" in pipeline and not found_via_fingerprint:
         print(" [PIPELINE STEP: MusicBrainz Text Search]")
-        query_str = req.query or (f"artist:\"{proposed_metadata['artist']}\" AND recording:\"{proposed_metadata['title']}\"" if proposed_metadata.get("artist") and proposed_metadata.get("title") else os.path.splitext(file_name)[0])
+        query_str = manual_query or (f"artist:\"{proposed_metadata['artist']}\" AND recording:\"{proposed_metadata['title']}\"" if proposed_metadata.get("artist") and proposed_metadata.get("title") else os.path.splitext(file_name)[0])
         print(f"   ↳ Executing search query: '{query_str}'")
         search_results, _ = search_musicbrainz_text(query_str)
         if search_results and len(search_results) > 0:
             mb_rec, _ = get_musicbrainz_recording_details(search_results[0]["mbid"])
             if mb_rec:
                 update_meta_dict(proposed_metadata, field_sources, pipeline, "musicbrainz", mb_rec)
-                if "MusicBrainz" not in sources_used:
-                    sources_used.append("MusicBrainz")
+                _add_source(sources_used, "MusicBrainz")
                 harvested["musicbrainz"] = mb_rec
                 print(f"   ↳ MusicBrainz Match: Album='{mb_rec.get('album')}', Year='{mb_rec.get('year')}'")
         else:
@@ -495,71 +764,96 @@ def identify_track(req: IdentifyRequest):
             ("live" in album_str.lower() and "live" not in title_str.lower()) or
             bool(re.match(r"^\d{4}-\d{2}-\d{2}", album_str))
         )
+
+        missing_core = not proposed_metadata.get("genre") or not proposed_metadata.get("album") or not proposed_metadata.get("year")
+        has_other_sources = any(k != "gemini_extract" for k in harvested.keys())
+        should_run_referee = (
+            (is_compilation_or_bootleg or missing_core or len(harvested) >= 2 or _looks_messy_metadata(proposed_metadata, file_name))
+            and not (gemini_extracted_initially and not has_other_sources)
+        )
         
-        if (is_compilation_or_bootleg or not proposed_metadata.get("genre")) and proposed_metadata.get("title") and proposed_metadata.get("artist"):
-            print(f"   ↳ Triggering Gemini AI referee for album/genre cleanup...")
+        if should_run_referee and proposed_metadata.get("title") and proposed_metadata.get("artist"):
+            print(f"   ↳ Triggering Gemini AI referee for metadata verification & cleanup...")
             gemini_fix = gemini_correct_compilation(
                 proposed_metadata["title"],
                 proposed_metadata["artist"],
                 proposed_metadata["album"],
                 harvested_candidates=harvested,
-                fallback_models=GEMINI_MODELS_FALLBACK_LIST
+                fallback_models=GEMINI_MODELS_FALLBACK_LIST,
+                filename=file_name,
+                folder_name=folder_name,
             )
             if gemini_fix:
-                sources_used.append("Gemini AI")
+                _add_source(sources_used, "Gemini AI")
                 harvested["gemini_referee"] = gemini_fix
-                if gemini_fix.get("album") and is_compilation_or_bootleg:
+
+                if gemini_fix.get("title"):
+                    update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "title", gemini_fix["title"])
+                if gemini_fix.get("artist"):
+                    update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "artist", gemini_fix["artist"])
+
+                album_changed_from_comp = bool(gemini_fix.get("album") and is_compilation_or_bootleg)
+                album_was_missing = bool(gemini_fix.get("album") and not proposed_metadata.get("album"))
+                if album_changed_from_comp or album_was_missing:
                     update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "album", gemini_fix["album"])
-                    update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "album_artist", gemini_fix.get("album_artist", proposed_metadata["artist"]))
-                    
+                    update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "album_artist", gemini_fix.get("album_artist") or proposed_metadata["artist"])
+
+                if gemini_fix.get("album_artist") and not proposed_metadata.get("album_artist"):
+                    update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "album_artist", gemini_fix["album_artist"])
+
+                if album_changed_from_comp or (not proposed_metadata.get("cover_url") and proposed_metadata.get("album")):
+                    target_album = proposed_metadata.get("album") or gemini_fix.get("album", "")
                     old_cover = proposed_metadata.get("cover_url", "")
-                    proposed_metadata["cover_url"] = "" # Reset cover to find studio one
-                    field_sources["cover_url"] = "gemini_referee"
-                    print(f"   ↳ Invalidate old compilation cover. Searching MusicBrainz for authoritative metadata on '{gemini_fix['album']}'...")
-                    
-                    new_mb_query = f'artist:"{proposed_metadata["artist"]}" AND release:"{gemini_fix["album"]}" AND recording:"{proposed_metadata["title"]}"'
+                    if album_changed_from_comp:
+                        proposed_metadata["cover_url"] = "" # Reset cover to find studio one
+                        field_sources["cover_url"] = "gemini_referee"
+                        print(f"   ↳ Invalidate old compilation cover. Searching MusicBrainz for authoritative metadata on '{target_album}'...")
+                    else:
+                        print(f"   ↳ Searching cover art for '{target_album}'...")
+
+                    new_mb_query = f'artist:"{proposed_metadata["artist"]}" AND release:"{target_album}" AND recording:"{proposed_metadata["title"]}"'
                     new_mb_results, _ = search_musicbrainz_text(new_mb_query)
-                    
                     if not new_mb_results:
-                        new_mb_query = f'artist:"{proposed_metadata["artist"]}" AND release:"{gemini_fix["album"]}"'
+                        new_mb_query = f'artist:"{proposed_metadata["artist"]}" AND release:"{target_album}"'
                         new_mb_results, _ = search_musicbrainz_text(new_mb_query)
 
                     found_new_cover = False
                     if new_mb_results and len(new_mb_results) > 0:
                         best_match = new_mb_results[0]
-                        update_meta_dict(proposed_metadata, field_sources, pipeline, "gemini_referee", best_match)
-                        
+                        if album_changed_from_comp:
+                            update_meta_dict(proposed_metadata, field_sources, pipeline, "gemini_referee", best_match)
                         new_rel_id = best_match.get("release_id")
                         if new_rel_id:
                             new_cover, _ = get_cover_art_url(new_rel_id)
                             if new_cover:
                                 update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "cover_url", new_cover)
                                 found_new_cover = True
-                                print("   ↳ Found new cover art for the studio album via MusicBrainz!")
-                    
-                    # Fallback cover art search via iTunes using corrected studio album
+                                print("   ↳ Found studio cover art via MusicBrainz!")
+
                     if not found_new_cover:
-                        print(f"   ↳ MusicBrainz didn't find cover. Re-querying iTunes for '{gemini_fix['album']}'...")
-                        it_meta, _ = search_itunes_text(proposed_metadata["artist"], gemini_fix["album"])
+                        print(f"   ↳ Re-querying iTunes for '{proposed_metadata['artist']} {target_album}'...")
+                        it_meta, _ = search_itunes_text(proposed_metadata["artist"], target_album)
                         if it_meta and it_meta.get("cover_url"):
                             update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "cover_url", it_meta["cover_url"])
                             found_new_cover = True
                             print("   ↳ Found studio cover art via iTunes re-query!")
 
-                    # Last resort fallback: restore the old cover if it matched the correct studio album
                     if not found_new_cover and old_cover:
                         update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "cover_url", old_cover)
                         print("   ↳ Restored original matched cover art as fallback.")
-                    
-                    if not proposed_metadata.get("track_number"):
-                        if gemini_fix.get("track_number"):
-                            update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "track_number", str(gemini_fix["track_number"]))
-                        elif "single" in str(gemini_fix["album"]).lower():
-                            update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "track_number", "1")
-                            
-                update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "year", str(gemini_fix.get("year", "")))
-                update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "genre", gemini_fix.get("genre", ""))
-                print(f"   ↳ Gemini Referee Corrected: Album='{proposed_metadata.get('album')}', Genre='{proposed_metadata.get('genre')}', Track='{proposed_metadata.get('track_number')}'")
+
+                if not proposed_metadata.get("track_number"):
+                    if gemini_fix.get("track_number"):
+                        update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "track_number", gemini_fix["track_number"])
+                    elif "single" in str(proposed_metadata.get("album", "")).lower():
+                        update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "track_number", "1")
+                if gemini_fix.get("disc_number") and not proposed_metadata.get("disc_number"):
+                    update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "disc_number", gemini_fix["disc_number"])
+                if gemini_fix.get("year"):
+                    update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "year", gemini_fix["year"])
+                if gemini_fix.get("genre"):
+                    update_meta(proposed_metadata, field_sources, pipeline, "gemini_referee", "genre", gemini_fix["genre"])
+                print(f"   ↳ Gemini Referee Corrected: Album='{proposed_metadata.get('album')}', Year='{proposed_metadata.get('year')}', Genre='{proposed_metadata.get('genre')}', Track='{proposed_metadata.get('track_number')}'")
             else:
                 if is_compilation_or_bootleg:
                     print("   ↳ Gemini offline. Running heuristic bootleg/live album cleanup...")
@@ -594,12 +888,29 @@ def identify_track(req: IdentifyRequest):
 
     if use_gemini_final:
         print(" [PIPELINE STEP: Gemini AI Final Aggregator]")
-        gemini_meta, err = gemini_final_aggregator(harvested, pipeline, GEMINI_MODELS_FALLBACK_LIST)
+        file_context = {
+            "filename": file_name,
+            "folder_name": folder_name,
+            "manual_query": manual_query,
+            "existing_tags": existing_tags,
+            "proposed_metadata": proposed_metadata,
+        }
+        gemini_meta, err = gemini_final_aggregator(
+            harvested,
+            pipeline,
+            GEMINI_MODELS_FALLBACK_LIST,
+            file_context=file_context,
+        )
         if gemini_meta:
-            sources_used.append("Gemini Final Aggregator")
+            _add_source(sources_used, "Gemini Final Aggregator")
             for k in ["title", "artist", "album", "album_artist", "year", "track_number", "disc_number", "genre", "cover_url", "bpm", "key"]:
                 if gemini_meta.get(k):
                     update_meta(proposed_metadata, field_sources, pipeline, "gemini_final_aggregator", k, str(gemini_meta[k]))
+            # If cover art is still missing after Gemini identified clean artist+title, try iTunes cover lookup
+            if not proposed_metadata.get("cover_url") and proposed_metadata.get("artist") and proposed_metadata.get("title"):
+                it_cov, _ = search_itunes_text(proposed_metadata["artist"], proposed_metadata["title"])
+                if it_cov and it_cov.get("cover_url"):
+                    update_meta(proposed_metadata, field_sources, pipeline, "gemini_final_aggregator", "cover_url", it_cov["cover_url"])
             print("   ↳ Gemini Final Aggregator successfully consolidated metadata.")
         else:
             print(f"   ↳ Gemini Final Aggregator failed: {err}")
@@ -610,6 +921,13 @@ def identify_track(req: IdentifyRequest):
 
     # Standardize & Normalize Title Case Across All Fields
     proposed_metadata = standardize_metadata(proposed_metadata)
+    proposed_metadata = _filter_resolved_by_options(
+        existing_tags,
+        proposed_metadata,
+        fix_metadata=fix_metadata,
+        fix_cover=fix_cover,
+        fix_lyrics=fix_lyrics,
+    )
 
     print("-" * 80)
     print(" ✅ [CONSENSUS COMPLETE] Consolidated Metadata:")
@@ -728,6 +1046,277 @@ def _apply_tags_to_file(req: TagWriteRequest) -> dict:
     return result
 
 
+_PLAYER_PLAYLISTS_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "playlists.json",
+)
+
+
+@app.post("/api/player/scan")
+def player_scan_directories(req: PlayerScanRequest):
+    """
+    Fast multi-directory audio library scanner for the built-in Music Player.
+    Reads tags, duration, cover flag, folder location, and mtime across all selected folders.
+    """
+    from backend.resolver.normalizer import get_audio_duration
+
+    supported_extensions = {".mp3", ".flac", ".m4a", ".mp4", ".wav", ".ogg"}
+    tracks = []
+    seen_paths = set()
+    valid_dirs = []
+
+    for raw_dir in req.paths:
+        clean_dir = (raw_dir or "").strip()
+        if not clean_dir or not os.path.isdir(clean_dir):
+            continue
+        abs_dir = os.path.abspath(clean_dir)
+        if abs_dir.lower() in {d.lower() for d in valid_dirs}:
+            continue
+        valid_dirs.append(abs_dir)
+
+        for root, _dirs, files in os.walk(abs_dir):
+            for fname in files:
+                ext = os.path.splitext(fname)[1].lower()
+                if ext not in supported_extensions:
+                    continue
+                full_path = os.path.abspath(os.path.join(root, fname))
+                norm_key = full_path.lower()
+                if norm_key in seen_paths:
+                    continue
+                seen_paths.add(norm_key)
+
+                try:
+                    stats = os.stat(full_path)
+                    raw_tags = read_tags(full_path) or {}
+                    duration = get_audio_duration(full_path) or 0.0
+                    folder_path = os.path.dirname(full_path)
+                    rel_folder = os.path.relpath(folder_path, abs_dir)
+                    folder_label = os.path.basename(abs_dir) if rel_folder == "." else f"{os.path.basename(abs_dir)} / {rel_folder.replace(os.sep, ' / ')}"
+
+                    tracks.append({
+                        "file_path": full_path,
+                        "file_name": fname,
+                        "format": ext[1:].upper(),
+                        "mtime": stats.st_mtime,
+                        "duration": round(duration, 2),
+                        "source_dir": abs_dir,
+                        "folder_path": folder_path,
+                        "folder_label": folder_label,
+                        "tags": {
+                            "title": raw_tags.get("title") or os.path.splitext(fname)[0],
+                            "artist": raw_tags.get("artist") or "Unknown Artist",
+                            "album": raw_tags.get("album") or "Unknown Album",
+                            "album_artist": raw_tags.get("album_artist") or "",
+                            "year": str(raw_tags.get("year") or "")[:4],
+                            "genre": raw_tags.get("genre") or "Unknown Genre",
+                            "track_number": raw_tags.get("track_number") or "",
+                            "has_cover": bool(raw_tags.get("has_cover")),
+                            "lyrics": raw_tags.get("lyrics") or "",
+                            "synced_lyrics": raw_tags.get("synced_lyrics") or "",
+                        },
+                    })
+                except Exception:
+                    continue
+
+    tracks.sort(key=lambda t: (t["tags"]["artist"].lower(), t["tags"]["album"].lower(), t["tags"]["title"].lower()))
+    return {
+        "success": True,
+        "count": len(tracks),
+        "directories": valid_dirs,
+        "tracks": tracks,
+    }
+
+
+@app.get("/api/cover")
+def get_audio_cover(path: str = Query(..., description="Absolute path of the audio file")):
+    """Serves embedded cover art directly with caching for the Music Player."""
+    abs_path = os.path.abspath(path)
+    if not os.path.isfile(abs_path):
+        raise HTTPException(status_code=404, detail="Audio file not found")
+    img_bytes, mime = extract_cover(abs_path)
+    if not img_bytes:
+        raise HTTPException(status_code=404, detail="No embedded cover art")
+    return Response(
+        content=img_bytes,
+        media_type=mime or "image/jpeg",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/api/player/playlists")
+def get_player_playlists():
+    """Loads saved user playlists."""
+    import json
+    try:
+        if os.path.isfile(_PLAYER_PLAYLISTS_FILE):
+            with open(_PLAYER_PLAYLISTS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return {"success": True, "playlists": data}
+    except Exception:
+        pass
+    return {"success": True, "playlists": []}
+
+
+@app.post("/api/player/playlists")
+def save_player_playlists(req: PlayerPlaylistsRequest):
+    """Persists user playlists to disk."""
+    import json
+    try:
+        with open(_PLAYER_PLAYLISTS_FILE, "w", encoding="utf-8") as f:
+            json.dump(req.playlists, f, ensure_ascii=False, indent=2)
+        return {"success": True, "count": len(req.playlists)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to save playlists: {e}")
+
+
+@app.post("/api/lyrics/search")
+def lyrics_search_endpoint(req: LyricsSearchRequest):
+    """
+    Searches LRCLIB and Lyrics.ovh in parallel, ranks results by synced-LRC
+    availability and exact audio duration match, and returns selectable candidates.
+    """
+    title = (req.title or "").strip()
+    artist = (req.artist or "").strip()
+    album = (req.album or "").strip()
+    query = (req.query or "").strip()
+
+    if not title and not artist and not query and req.file_path and os.path.isfile(req.file_path):
+        tags = read_tags(req.file_path) or {}
+        title = (tags.get("title") or os.path.splitext(os.path.basename(req.file_path))[0]).strip()
+        artist = (tags.get("artist") or "").strip()
+        album = (tags.get("album") or "").strip()
+
+    if not title and not artist and not query:
+        raise HTTPException(status_code=400, detail="Provide title, artist, query, or file_path")
+
+    candidates = search_lyrics_candidates(
+        title=title,
+        artist=artist,
+        album=album,
+        duration=req.duration,
+        file_path=req.file_path,
+        query=query,
+        limit=min(max(int(req.limit or 8), 1), 15),
+    )
+    return {"success": True, "count": len(candidates), "candidates": candidates}
+
+
+@app.post("/api/lyrics/shift")
+def lyrics_shift_endpoint(req: LyricsShiftRequest):
+    """Shifts all LRC timestamps by offset_ms milliseconds."""
+    shifted = shift_lrc_timestamps(req.synced_lyrics, req.offset_ms)
+    return {"success": True, "synced_lyrics": shifted}
+
+
+@app.post("/api/lyrics/export-lrc")
+def lyrics_export_endpoint(req: LyricsExportRequest):
+    """Saves a .lrc sidecar file right next to the audio file (for Musicolet/mobile players)."""
+    if not req.synced_lyrics or not req.synced_lyrics.strip():
+        raise HTTPException(status_code=400, detail="No synced lyrics to export")
+    try:
+        lrc_path = export_lrc_sidecar(req.file_path, req.synced_lyrics)
+        return {"success": True, "lrc_path": lrc_path}
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to export .lrc: {e}")
+
+
+@app.get("/api/resolver/sources")
+def list_resolver_sources():
+    """Returns the official websites used by the Official Metadata Resolver."""
+    return {"sources": OFFICIAL_SOURCES}
+
+
+@app.post("/api/resolve-and-embed")
+def resolve_and_embed_endpoint(req: ResolveAndEmbedRequest):
+    """
+    One-click resolve & embed for one or more tracks:
+    Searches official websites using each file's current metadata + duration,
+    determines the exact song, and embeds the canonical tags & cover art directly.
+    """
+    results = []
+    embedded = 0
+    skipped = 0
+    failed = 0
+    min_conf = float(req.min_confidence if req.min_confidence is not None else 55.0)
+
+    for fp in req.file_paths:
+        if not os.path.exists(fp):
+            failed += 1
+            results.append({"file_path": fp, "status": "failed", "error": "File not found"})
+            continue
+        try:
+            id_req = IdentifyRequest(
+                file_path=fp,
+                pipeline=req.pipeline,
+                use_gemini_final=req.use_gemini_final,
+                resolver_mode=req.resolver_mode or "official",
+                fallback_to_pipeline=bool(req.fallback_to_pipeline),
+                fix_metadata=req.fix_metadata,
+                fix_cover=req.fix_cover,
+                fix_lyrics=req.fix_lyrics,
+            )
+            id_res = identify_track(id_req)
+            if not id_res or not id_res.get("success") or not id_res.get("metadata"):
+                skipped += 1
+                results.append({
+                    "file_path": fp,
+                    "status": "skipped",
+                    "error": (id_res or {}).get("detail") or "No confident official match found",
+                })
+                continue
+
+            meta = id_res["metadata"]
+            conf = id_res.get("confidence")
+            if conf is not None and float(conf) < min_conf:
+                skipped += 1
+                results.append({
+                    "file_path": fp,
+                    "status": "skipped",
+                    "confidence": conf,
+                    "error": f"Match confidence ({conf}%) below threshold ({min_conf}%)",
+                })
+                continue
+
+            fix_cover = True if req.fix_cover is None else bool(req.fix_cover)
+            fix_metadata = True if req.fix_metadata is None else bool(req.fix_metadata)
+            write_req = TagWriteRequest(
+                file_path=fp,
+                metadata=meta,
+                cover_url=(meta.get("cover_url") or None) if fix_cover else None,
+                organize=bool(req.organize) if fix_metadata else False,
+                organize_pattern=req.organize_pattern or "{artist} - {title}",
+                output_directory=req.output_directory or None,
+            )
+            save_res = _apply_tags_to_file(write_req)
+            embedded += 1
+            results.append({
+                "file_path": fp,
+                "saved_path": save_res.get("saved_path", fp),
+                "status": "embedded",
+                "title": meta.get("title", ""),
+                "artist": meta.get("artist", ""),
+                "album": meta.get("album", ""),
+                "year": meta.get("year", ""),
+                "confidence": conf,
+                "sources_used": id_res.get("sources_used") or meta.get("sources_used") or [],
+                "official_url": id_res.get("official_url") or meta.get("official_url") or "",
+            })
+        except Exception as e:
+            failed += 1
+            results.append({"file_path": fp, "status": "failed", "error": str(e)})
+
+    return {
+        "success": embedded > 0 or (failed == 0 and skipped == 0),
+        "embedded": embedded,
+        "skipped": skipped,
+        "failed": failed,
+        "results": results,
+    }
+
+
 @app.post("/api/write-tags")
 def write_tags_endpoint(req: TagWriteRequest):
     """
@@ -804,12 +1393,17 @@ def gemini_extract_endpoint(req: GeminiRequest):
     folder = req.folder_name or os.path.basename(os.path.dirname(file_path))
     
     # Read existing tags to pass as context
-    tags = read_tags(file_path)
+    tags = read_tags(file_path) or {}
     
     metadata, err = gemini_extract_metadata(filename, folder, tags, fallback_models=GEMINI_MODELS_FALLBACK_LIST)
     if err:
         raise HTTPException(status_code=500, detail=err)
-        
+
+    if not metadata.get("album_artist") and metadata.get("artist"):
+        metadata["album_artist"] = metadata["artist"]
+    metadata = standardize_metadata(metadata)
+    metadata["sources_used"] = ["Gemini AI"]
+
     return {"success": True, "metadata": metadata}
 
 
@@ -838,10 +1432,13 @@ def save_models_to_env(model_names: list[str]):
     with open(env_path, "w", encoding="utf-8") as f:
         f.writelines(new_lines)
 
-@app.get("/api/audio")
-def stream_audio(path: str = Query(..., description="Absolute path of the audio file to stream")):
+@app.api_route("/api/audio", methods=["GET", "HEAD"])
+def stream_audio(
+    request: Request,
+    path: str = Query(..., description="Absolute path of the audio file to stream"),
+):
     """
-    Streams a local audio file for in-app playback with range request support.
+    Streams a local audio file for in-app playback with full HTTP byte-range (206) support.
     """
     abs_path = os.path.abspath(path)
     if not os.path.isfile(abs_path):
@@ -859,7 +1456,73 @@ def stream_audio(path: str = Query(..., description="Absolute path of the audio 
     if ext not in mime_map:
         raise HTTPException(status_code=400, detail="Unsupported audio format")
 
-    return FileResponse(abs_path, media_type=mime_map[ext], filename=os.path.basename(abs_path))
+    media_type = mime_map[ext]
+    file_size = os.path.getsize(abs_path)
+    range_header = request.headers.get("range")
+
+    start = 0
+    end = file_size - 1
+    status_code = 200
+
+    if range_header and file_size > 0:
+        m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if not m or (m.group(1) == "" and m.group(2) == ""):
+            return Response(
+                status_code=416,
+                headers={"Content-Range": f"bytes */{file_size}", "Accept-Ranges": "bytes"},
+            )
+        start_str, end_str = m.group(1), m.group(2)
+        if start_str == "":
+            # Suffix byte range: bytes=-N
+            suffix_len = int(end_str)
+            if suffix_len <= 0:
+                return Response(
+                    status_code=416,
+                    headers={"Content-Range": f"bytes */{file_size}", "Accept-Ranges": "bytes"},
+                )
+            start = max(0, file_size - suffix_len)
+            end = file_size - 1
+        else:
+            start = int(start_str)
+            end = int(end_str) if end_str != "" else file_size - 1
+            if start >= file_size or end < start:
+                return Response(
+                    status_code=416,
+                    headers={"Content-Range": f"bytes */{file_size}", "Accept-Ranges": "bytes"},
+                )
+            end = min(end, file_size - 1)
+        status_code = 206
+
+    content_length = max(0, end - start + 1) if file_size > 0 else 0
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(content_length),
+        "Cache-Control": "no-cache",
+    }
+    if status_code == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+
+    if request.method == "HEAD":
+        return Response(status_code=status_code, media_type=media_type, headers=headers)
+
+    def iter_file():
+        chunk_size = 65536
+        with open(abs_path, "rb") as f:
+            f.seek(start)
+            remaining = content_length
+            while remaining > 0:
+                data = f.read(min(chunk_size, remaining))
+                if not data:
+                    break
+                remaining -= len(data)
+                yield data
+
+    return StreamingResponse(
+        iter_file(),
+        status_code=status_code,
+        media_type=media_type,
+        headers=headers,
+    )
 
 
 _AUDIO_EXTENSIONS = {".mp3", ".flac", ".m4a", ".mp4", ".wav", ".ogg"}
@@ -1049,6 +1712,169 @@ def find_duplicates_endpoint(req: FindDuplicatesRequest):
         "groups": groups,
         "duplicate_count": duplicate_count,
     }
+
+
+@app.post("/api/clean-links")
+def clean_links_endpoint(req: CleanLinksRequest):
+    """
+    Aggressively removes all URLs, domain names, emails, Telegram handles, and ID3/MP4/FLAC URL frames
+    from every metadata frame of the given audio files (and cleans filenames containing links/domains).
+    """
+    cleaned = 0
+    skipped = 0
+    failed = 0
+    results = []
+
+    for raw_path in req.file_paths:
+        abs_path = os.path.abspath(raw_path)
+        ext = os.path.splitext(abs_path)[1].lower()
+        if ext not in _AUDIO_EXTENSIONS or not os.path.isfile(abs_path):
+            failed += 1
+            results.append({
+                "success": False,
+                "original_path": raw_path,
+                "error": "File does not exist or unsupported audio format",
+            })
+            continue
+
+        tag_res = purge_links_from_file_tags(abs_path)
+        if not tag_res.get("success"):
+            failed += 1
+            results.append({
+                "success": False,
+                "original_path": abs_path,
+                "error": tag_res.get("error", "Failed to purge links from tags"),
+            })
+            continue
+
+        cleaned_fields = list(tag_res.get("cleaned_fields") or [])
+        saved_path = abs_path
+        moved = False
+        move_error = None
+
+        if req.clean_filenames:
+            dir_name = os.path.dirname(abs_path)
+            base_stem = os.path.splitext(os.path.basename(abs_path))[0]
+            if contains_links_or_domains(base_stem):
+                new_stem = clean_filename_segment(base_stem)
+                if new_stem and new_stem != "Unknown":
+                    candidate = os.path.abspath(os.path.join(dir_name, f"{new_stem}{ext}"))
+                    if candidate != abs_path:
+                        try:
+                            lrc_old = os.path.splitext(abs_path)[0] + ".lrc"
+                            lrc_new = os.path.splitext(candidate)[0] + ".lrc"
+                            _safe_move_file(abs_path, candidate)
+                            saved_path = candidate
+                            moved = True
+                            if "filename" not in cleaned_fields:
+                                cleaned_fields.append("filename")
+                            if os.path.exists(lrc_old) and os.path.abspath(lrc_old) != os.path.abspath(lrc_new):
+                                _safe_move_file(lrc_old, lrc_new)
+                        except Exception as e:
+                            move_error = str(e)
+
+        if tag_res.get("modified") or moved:
+            cleaned += 1
+        else:
+            skipped += 1
+
+        entry = {
+            "success": True,
+            "original_path": abs_path,
+            "saved_path": saved_path,
+            "moved": moved,
+            "cleaned_fields": cleaned_fields,
+        }
+        if move_error:
+            entry["move_error"] = move_error
+        results.append(entry)
+
+    return {
+        "success": failed == 0,
+        "cleaned": cleaned,
+        "skipped": skipped,
+        "failed": failed,
+        "results": results,
+    }
+
+
+def _open_native_folder_dialog(initial_dir: Optional[str] = None, title: str = "Select Folder") -> Optional[str]:
+    """Opens the native OS folder picker dialog and returns the selected directory path (or None if cancelled)."""
+    resolved_initial = ""
+    if initial_dir:
+        candidate = os.path.abspath(initial_dir.strip())
+        if os.path.isdir(candidate):
+            resolved_initial = candidate
+        elif os.path.isdir(os.path.dirname(candidate)):
+            resolved_initial = os.path.dirname(candidate)
+
+    # When running unfrozen Python, run Tk in a short-lived subprocess so it always owns the main thread cleanly
+    if not getattr(sys, "frozen", False):
+        import subprocess
+        import json as _json
+        script = (
+            "import json, os, sys, tkinter as tk\n"
+            "from tkinter import filedialog\n"
+            "root = tk.Tk()\n"
+            "root.withdraw()\n"
+            "try:\n"
+            "    root.attributes('-topmost', True)\n"
+            "except Exception:\n"
+            "    pass\n"
+            "kwargs = {'title': sys.argv[1], 'mustexist': True}\n"
+            "if len(sys.argv) > 2 and sys.argv[2] and os.path.isdir(sys.argv[2]):\n"
+            "    kwargs['initialdir'] = sys.argv[2]\n"
+            "selected = filedialog.askdirectory(**kwargs)\n"
+            "root.destroy()\n"
+            "print(json.dumps({'path': os.path.normpath(selected) if selected else None}))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script, title or "Select Folder", resolved_initial],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or "Folder picker dialog failed")
+        out_lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        if not out_lines:
+            return None
+        payload = _json.loads(out_lines[-1])
+        return payload.get("path")
+
+    # Frozen executable fallback: open Tk dialog directly
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        root.attributes("-topmost", True)
+    except Exception:
+        pass
+    try:
+        kwargs = {"title": title or "Select Folder", "mustexist": True}
+        if resolved_initial:
+            kwargs["initialdir"] = resolved_initial
+        selected = filedialog.askdirectory(**kwargs)
+        return os.path.normpath(selected) if selected else None
+    finally:
+        root.destroy()
+
+
+@app.post("/api/browse-folder")
+def browse_folder_endpoint(req: BrowseFolderRequest):
+    """Opens a native OS folder browser dialog and returns the selected absolute directory path."""
+    try:
+        selected = _open_native_folder_dialog(req.initial_dir, req.title or "Select Music Folder")
+        return {
+            "success": True,
+            "path": selected,
+            "cancelled": not bool(selected),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to open folder browser: {str(e)}")
 
 
 @app.get("/api/providers/status")
@@ -1252,7 +2078,7 @@ def reset_gemini_defaults():
     global GEMINI_MODELS_FALLBACK_LIST
     target_models = list(DEFAULT_GEMINI_MODELS)
 
-    if GEMINI_API_KEY:
+    if is_valid_key(GEMINI_API_KEY):
         try:
             available = {
                 m.name
@@ -1280,15 +2106,9 @@ def list_gemini_models():
     
     fallback_models = [
         {
-            "name": "models/gemini-3.8-flash",
-            "display_name": "Gemini 3.8 Flash",
-            "description": "Fast, high-accuracy latest 3.8 Flash model for music metadata analysis.",
-            "supported": True
-        },
-        {
-            "name": "models/gemini-3.5-flash",
-            "display_name": "Gemini 3.5 Flash",
-            "description": "Fast general-purpose Gemini 3.5 Flash model for metadata consensus.",
+            "name": "models/gemini-flash-lite-latest",
+            "display_name": "Gemini Flash-Lite Latest",
+            "description": "Fastest lightweight Gemini Flash-Lite alias (recommended #1).",
             "supported": True
         },
         {
@@ -1298,20 +2118,32 @@ def list_gemini_models():
             "supported": True
         },
         {
+            "name": "models/gemini-3.1-flash-lite",
+            "display_name": "Gemini 3.1 Flash Lite",
+            "description": "Fast, reliable Gemini 3.1 Flash-Lite model.",
+            "supported": True
+        },
+        {
             "name": "models/gemini-flash-latest",
             "display_name": "Gemini Flash Latest",
             "description": "Latest general Gemini Flash alias.",
             "supported": True
         },
         {
-            "name": "models/gemini-flash-lite-latest",
-            "display_name": "Gemini Flash-Lite Latest",
-            "description": "Latest lightweight Gemini Flash-Lite alias.",
+            "name": "models/gemini-3.5-flash",
+            "display_name": "Gemini 3.5 Flash",
+            "description": "General-purpose Gemini 3.5 Flash model for metadata consensus.",
+            "supported": True
+        },
+        {
+            "name": "models/gemini-3.8-flash",
+            "display_name": "Gemini 3.8 Flash",
+            "description": "High-accuracy Gemini 3.8 Flash model for music metadata analysis.",
             "supported": True
         },
     ]
     
-    if not GEMINI_API_KEY:
+    if not is_valid_key(GEMINI_API_KEY):
         return {"success": False, "error": "API Key is missing", "models": fallback_models, "api_key_status": "missing"}
         
     try:
@@ -1361,21 +2193,244 @@ def test_gemini_model(req: GeminiTestModelRequest):
     import google.generativeai as genai
     import time
     
-    if not GEMINI_API_KEY:
+    if not is_valid_key(GEMINI_API_KEY):
         return {"success": False, "error": "Gemini API key is not configured in your .env"}
         
     try:
         model = genai.GenerativeModel(req.model_name)
         start_time = time.time()
-        response = model.generate_content("test", generation_config={"max_output_tokens": 5})
+        response = model.generate_content(
+            "Reply with OK",
+            generation_config={"max_output_tokens": 64},
+            request_options={"timeout": 20},
+        )
         latency = round(time.time() - start_time, 2)
+        text = _extract_gemini_response_text(response).strip()
         
-        if response.text:
-            return {"success": True, "latency": latency, "response_sample": response.text.strip()}
+        if text:
+            return {"success": True, "latency": latency, "response_sample": text[:80]}
         else:
             return {"success": False, "error": "Received empty response from model"}
     except Exception as e:
         return {"success": False, "error": str(e)}
+
+
+# --- MUSIC DOWNLOADER (WEB SCRAPING) ROUTES ---
+
+def _default_download_dir() -> str:
+    env_dir = (os.getenv("AION_DOWNLOAD_DIR") or "").strip()
+    if env_dir and os.path.isdir(env_dir):
+        return env_dir
+    return os.path.join(os.path.expanduser("~"), "Downloads")
+
+
+def _default_library_dir() -> str:
+    env_dir = (os.getenv("AION_LIBRARY_DIR") or "").strip()
+    if env_dir and os.path.isdir(env_dir):
+        return env_dir
+    music_dir = os.path.join(os.path.expanduser("~"), "Music")
+    return music_dir if os.path.isdir(music_dir) else ""
+
+
+@app.get("/api/downloader/providers")
+def get_downloader_providers():
+    """Return all registered music website scrapers (active + planned)."""
+    return {
+        "success": True,
+        "providers": list_scraper_providers(),
+        "default_output_dir": _default_download_dir(),
+        "default_library_dir": _default_library_dir(),
+    }
+
+
+@app.post("/api/downloader/search")
+def search_downloader(req: DownloaderSearchRequest):
+    """
+    Scrape active music websites directly and return songs + details.
+    - When search_mode == 'artist', verifies/corrects the artist name via APIs first.
+    - Enforces `limit` (default 50) as the maximum number of songs NOT available locally.
+    """
+    query = (req.query or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Search query cannot be empty")
+
+    provider_id = (req.provider or "all").strip().lower()
+    target_new_limit = max(1, min(int(req.limit or 50), 100))
+    mode = (req.search_mode or "artist").strip().lower()
+
+    # Step 1: When searching by Singer/Artist, verify & correct the artist name via APIs
+    resolved_artist = None
+    search_queries = [query]
+    if mode == "artist":
+        resolved_artist = resolve_artist_name(query)
+        if resolved_artist.get("search_queries"):
+            search_queries = resolved_artist["search_queries"]
+
+    # Fetch a large deduplicated pool so we still have up to 50 non-local songs after library matching
+    pool_limit = max(150, target_new_limit * 3)
+
+    try:
+        if provider_id == "all":
+            data = search_all_active_providers(
+                search_queries[0],
+                limit=pool_limit,
+                search_mode=mode,
+                extra_queries=search_queries[1:],
+            )
+        else:
+            provider = get_scraper_provider(provider_id)
+            if not provider:
+                raise HTTPException(status_code=400, detail=f"Unknown provider: {req.provider}")
+            if provider.status != "active":
+                raise HTTPException(
+                    status_code=501,
+                    detail=f"{provider.name} ({provider.domain}) scraper is planned and not enabled yet.",
+                )
+            data = provider.search(search_queries[0], limit=pool_limit, search_mode=mode)
+        results = data.get("results", [])
+
+        if req.include_remixes is False:
+            results = [r for r in results if not r.get("is_remix")]
+
+        # Step 2: Check local music library + download folder to tag tracks that already exist
+        target_dir = (req.output_dir or "").strip() or _default_download_dir()
+        search_dirs = []
+        lib_dir_checked = ""
+        if req.check_library is not False:
+            lib_dir = (req.library_dir or "").strip() or _default_library_dir()
+            if lib_dir and os.path.isdir(lib_dir):
+                search_dirs.append((lib_dir, "library"))
+                lib_dir_checked = lib_dir
+        if target_dir and os.path.isdir(target_dir):
+            search_dirs.append((target_dir, "download_folder"))
+
+        annotate_existing_in_library(results, search_dirs)
+
+        # Step 3: Cap results at `target_new_limit` (50) songs that are NOT available locally
+        final_results = []
+        new_count = 0
+        existing_count = 0
+        for item in results:
+            if item.get("already_exists"):
+                existing_count += 1
+                final_results.append(item)
+            else:
+                if new_count < target_new_limit:
+                    new_count += 1
+                    final_results.append(item)
+
+        return {
+            "success": True,
+            "provider": data.get("provider"),
+            "provider_name": data.get("provider_name"),
+            "query": query,
+            "search_mode": data.get("search_mode", mode),
+            "resolved_artist": resolved_artist,
+            "total": len(final_results),
+            "new_count": new_count,
+            "existing_count": existing_count,
+            "library_dir_checked": lib_dir_checked,
+            "results": final_results,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Scraping failed: {str(e)}")
+
+
+@app.post("/api/downloader/download")
+def download_from_scraper(req: DownloaderDownloadRequest):
+    """Download a scraped MP3 directly to disk, validate audio, and clean website tags."""
+    target_dir = (req.output_dir or "").strip() or _default_download_dir()
+    try:
+        res = download_scraped_track(
+            url=req.url,
+            artist=req.artist or "",
+            title=req.title,
+            output_dir=target_dir,
+            cover_url=req.cover_url,
+            clean_tags=True if req.clean_tags is None else bool(req.clean_tags),
+            referer=req.referer or "https://melonmusic.ir/",
+        )
+        return res
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Download failed: {str(e)}")
+
+
+@app.get("/api/downloader/preview")
+async def preview_scraped_audio(
+    request: Request,
+    url: str = Query(..., description="Direct MP3 URL to stream for in-app preview"),
+    referer: Optional[str] = Query("https://melonmusic.ir/", description="Referer header"),
+):
+    """
+    Proxy remote MP3 audio with full HTTP Range (206 Partial Content) support
+    so seeking anywhere in the progress bar works smoothly without resetting to 0:00.
+    """
+    if not url.lower().startswith(("http://", "https://")) or ".mp3" not in url.lower():
+        raise HTTPException(status_code=400, detail="Invalid MP3 preview URL")
+
+    import httpx
+
+    encoded = encode_media_url(url)
+    headers = dict(SCRAPER_HEADERS)
+    if referer:
+        headers["Referer"] = referer
+    range_header = request.headers.get("range")
+    if range_header:
+        headers["Range"] = range_header
+
+    client = httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=30.0, verify=False)
+    try:
+        upstream_req = client.build_request("GET", encoded)
+        upstream_resp = await client.send(upstream_req, stream=True)
+    except Exception as exc:
+        await client.aclose()
+        raise HTTPException(status_code=502, detail=f"Preview stream failed: {exc}")
+
+    if upstream_resp.status_code not in (200, 206):
+        status = upstream_resp.status_code
+        await upstream_resp.aclose()
+        await client.aclose()
+        raise HTTPException(status_code=502, detail=f"Remote server returned HTTP {status}")
+
+    resp_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+    }
+    for h in ("content-length", "content-range", "etag", "last-modified"):
+        val = upstream_resp.headers.get(h)
+        if val:
+            resp_headers[h.title()] = val
+
+    async def _aiter_stream():
+        try:
+            async for chunk in upstream_resp.aiter_bytes(chunk_size=32768):
+                yield chunk
+        finally:
+            await upstream_resp.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        _aiter_stream(),
+        status_code=upstream_resp.status_code,
+        media_type=upstream_resp.headers.get("content-type", "audio/mpeg").split(";")[0],
+        headers=resp_headers,
+    )
+
+
+@app.post("/api/shutdown")
+def shutdown_app():
+    """Cleanly stop the background Aion server (useful when running windowless)."""
+    import threading
+
+    def _stop():
+        os._exit(0)
+
+    threading.Timer(0.3, _stop).start()
+    return {"success": True, "message": "Aion Track Organizer is shutting down."}
 
 
 # --- SERVE BUILT FRONTEND STATIC FILES ---

@@ -25,22 +25,18 @@ for _env_path in _env_candidates:
 
 # Setup Gemini API Key if available
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-if GEMINI_API_KEY:
-    try:
-        genai.configure(api_key=GEMINI_API_KEY)
-    except Exception as e:
-        print(f"Gemini API key configure warning: {e}")
 
 # AcoustID public client ID (Users can override this in their .env)
 ACOUSTID_CLIENT_KEY = os.getenv("ACOUSTID_CLIENT_KEY", "8Wa5ZCcZ")
 
-# Default Gemini fallback priority (current API models: 3.8, 3.5, flash-lite, latest aliases)
+# Default Gemini fallback priority (fast flash-lite models first to avoid timeouts, then flash models)
 DEFAULT_GEMINI_MODELS = [
-    "models/gemini-3.8-flash",
-    "models/gemini-3.5-flash",
-    "models/gemini-3.5-flash-lite",
-    "models/gemini-flash-latest",
     "models/gemini-flash-lite-latest",
+    "models/gemini-3.5-flash-lite",
+    "models/gemini-3.1-flash-lite",
+    "models/gemini-flash-latest",
+    "models/gemini-3.5-flash",
+    "models/gemini-3.8-flash",
 ]
 
 def get_socks_proxies():
@@ -60,15 +56,52 @@ def is_valid_key(key_str):
         return False
     return True
 
-_DOMAIN_TLD_RE = r'(?:com|ir|net|org|co|io|info|biz|me|tv|fm|cc|xyz|site|online|music|mp3|app|gg|uk|de|fr|ru|in|ca|au|us|eu|pro|club|fun|vip|top|link|ly|be)'
-_URL_RE = re.compile(r'(?:https?|ftp)://\S+', re.IGNORECASE)
-_WWW_RE = re.compile(r'\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#]\S*)?', re.IGNORECASE)
+
+def configure_gemini_client():
+    """Configures google.generativeai with REST transport for reliable timeout & proxy handling on Windows."""
+    if is_valid_key(GEMINI_API_KEY):
+        try:
+            genai.configure(api_key=GEMINI_API_KEY.strip(), transport="rest")
+            return True
+        except Exception as e:
+            print(f"Gemini API key configure warning: {e}")
+    return False
+
+
+configure_gemini_client()
+
+_DOMAIN_TLD_RE = (
+    r'(?:com|ir|net|org|co|io|info|biz|me|tv|fm|cc|xyz|site|online|music|app|gg|'
+    r'uk|de|fr|ru|in|ca|au|us|eu|pro|club|fun|vip|top|link|ly|be|to|sh|ws|pw|tk|'
+    r'ml|ga|cf|gq|su|ua|pl|nl|se|no|fi|es|it|br|jp|kr|cn|tr|pk|af|ae|az|am|ge|'
+    r'live|stream|download|audio|songs|media|world|today|store|shop|tech|dev|ai|'
+    r'page|click|mobi|asia|name|bz|cx|la|im|nu|ch|at|dk|cz|gr|hu|ro|bg|rs|hr|si|'
+    r'sk|lt|lv|ee|ie|pt|mx|ar|cl|pe|nz|za|id|my|sg|th|vn|ph|eg|sa|il|edu|gov|'
+    r'one|best|icu|cfd|sbs|cyou|buzz|rest|bar|lol|wtf|art|band|dj|radio|sound|hits)'
+)
+_URL_RE = re.compile(r'(?:https?|ftp)://[^\s<>"\'\)\]}]+', re.IGNORECASE)
+_WWW_RE = re.compile(r'(?<![a-z0-9])www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/?#][^\s<>"\'\)\]}]*)?', re.IGNORECASE)
+_EMAIL_RE = re.compile(r'(?<![a-z0-9._%+-])[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+(?![a-z0-9])', re.IGNORECASE)
+_TELEGRAM_HANDLE_RE = re.compile(r'(?:^|(?<=[\s(\[{|_\-,/:«»]))@[a-z0-9_]{3,}(?=$|[\s)\]}|_\-,/.:«»])', re.IGNORECASE)
 _BARE_DOMAIN_RE = re.compile(
-    r'(?:^|(?<=[\s(\[{|_\-,/]))(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+'
+    r'(?<![a-z0-9@])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+'
     + _DOMAIN_TLD_RE
-    + r'(?:\.[a-z]{2,3})?(?:[/?#]\S*)?(?=$|[\s)\]}|_\-,/\.])',
+    + r'(?:\.[a-z]{2,3})?(?:[/?#][^\s<>"\'\)\]}]*)?(?![a-z0-9])',
     re.IGNORECASE,
 )
+
+
+def contains_links_or_domains(text) -> bool:
+    """Returns True if text contains any URL, www link, email, bare domain, or Telegram handle."""
+    if not text or not isinstance(text, str):
+        return False
+    return bool(
+        _URL_RE.search(text)
+        or _WWW_RE.search(text)
+        or _EMAIL_RE.search(text)
+        or _BARE_DOMAIN_RE.search(text)
+        or _TELEGRAM_HANDLE_RE.search(text)
+    )
 
 
 def _strip_links_from_line(text: str) -> str:
@@ -76,14 +109,17 @@ def _strip_links_from_line(text: str) -> str:
         return ""
     cleaned = _URL_RE.sub("", text)
     cleaned = _WWW_RE.sub("", cleaned)
+    cleaned = _EMAIL_RE.sub("", cleaned)
     cleaned = _BARE_DOMAIN_RE.sub("", cleaned)
-    # Remove empty brackets/parens left behind after domain removal
-    for _ in range(2):
-        cleaned = re.sub(r'\(\s*\)|\[\s*\]|\{\s*\}', "", cleaned)
+    cleaned = _TELEGRAM_HANDLE_RE.sub("", cleaned)
+    # Remove empty brackets/parens/quotes left behind after link/domain removal
+    for _ in range(3):
+        cleaned = re.sub(r'\(\s*\)|\[\s*\]|\{\s*\}|«\s*»', "", cleaned)
     # Clean dangling separators left at edges or doubled up
-    cleaned = re.sub(r'\s*[\-|_•·]{2,}\s*', " - ", cleaned)
+    cleaned = re.sub(r'\s*:\s*[\-|_•·—–]\s*', " - ", cleaned)
+    cleaned = re.sub(r'\s*[\-|_•·—–]{2,}\s*', " - ", cleaned)
     cleaned = re.sub(r'\s{2,}', " ", cleaned)
-    cleaned = re.sub(r'^[\s\-|_•·,]+|[\s\-|_•·,]+$', "", cleaned)
+    cleaned = re.sub(r'^[\s\-|_•·—–,:;]+|[\s\-|_•·—–,:;]+$', "", cleaned)
     return cleaned.strip()
 
 
@@ -189,11 +225,27 @@ def standardize_title_case(text):
     small_words = {"a", "an", "and", "as", "at", "but", "by", "for", "in", "nor", "of", "on", "or", "so", "the", "to", "up", "yet", "v.", "vs.", "via", "ft.", "feat."}
     cased = []
     for i, w in enumerate(words):
-        w_lower = w.lower()
-        if i == 0 or i == len(words) - 1 or w_lower not in small_words:
-            cased.append(w.capitalize())
+        # Preserve leading/trailing brackets/quotes so "(Remastered)" doesn't become "(remastered)"
+        m = re.match(r'^([(\[{"\']*)(.*?)([)\]}"\']*)$', w)
+        prefix, core, suffix = m.groups() if m else ("", w, "")
+        if not core:
+            cased.append(w)
+            continue
+        core_lower = core.lower()
+        # Preserve intentional uppercase acronyms (e.g. DJ, EDM, R&B, OST, TM, II, III, AC/DC)
+        alpha_only = re.sub(r'[^A-Za-z]', '', core)
+        is_acronym = bool(alpha_only) and len(alpha_only) <= 4 and alpha_only.isupper() and (len(core) <= 5)
+        if is_acronym:
+            cased.append(f"{prefix}{core}{suffix}")
+        elif i > 0 and i < len(words) - 1 and not prefix and core_lower in small_words:
+            cased.append(f"{prefix}{core_lower}{suffix}")
         else:
-            cased.append(w_lower)
+            # Capitalize first character of core while preserving internal uppercase (e.g. McCartney, iPhone)
+            if any(c.isupper() for c in core[1:]) and not core.isupper():
+                cased_core = core[0].upper() + core[1:]
+            else:
+                cased_core = core.capitalize()
+            cased.append(f"{prefix}{cased_core}{suffix}")
     return " ".join(cased).strip()
 
 def standardize_metadata(metadata):
@@ -444,52 +496,220 @@ def search_discogs_master(artist, title):
     except Exception as e:
         return None, f"Discogs fetch failed: {e}"
 
+# --- SHARED GEMINI API HELPERS ---
+
+_GEMINI_MODEL_COOLDOWN: dict[str, float] = {}
+_GEMINI_PLACEHOLDER_VALUES = {
+    "none", "null", "n/a", "na", "unknown", "unknown artist",
+    "unknown album", "unknown title", "undefined", "various",
+}
+
+
+def _extract_gemini_response_text(response) -> str:
+    """Safely extracts text from a google.generativeai response without raising ValueError on empty parts."""
+    if response is None:
+        return ""
+    try:
+        txt = response.text
+        if txt:
+            return txt
+    except Exception:
+        pass
+    try:
+        candidates = getattr(response, "candidates", None) or []
+        for cand in candidates:
+            content = getattr(cand, "content", None)
+            parts = getattr(content, "parts", None) or []
+            chunks = [getattr(p, "text", "") for p in parts if getattr(p, "text", "")]
+            if chunks:
+                return "\n".join(chunks)
+    except Exception:
+        pass
+    return ""
+
+
+def _parse_gemini_json_object(raw_text: str) -> dict:
+    """Parses a JSON object from Gemini output, stripping markdown fences and unwrapping 1-element lists."""
+    if not raw_text or not isinstance(raw_text, str):
+        raise ValueError("Empty response from Gemini")
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text).strip()
+
+    parsed = None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        # Fallback: extract first top-level JSON object or array
+        start_obj = text.find("{")
+        end_obj = text.rfind("}")
+        if start_obj != -1 and end_obj > start_obj:
+            parsed = json.loads(text[start_obj:end_obj + 1])
+        else:
+            raise
+
+    if isinstance(parsed, list):
+        if parsed and isinstance(parsed[0], dict):
+            parsed = parsed[0]
+        else:
+            raise ValueError("Gemini returned a JSON list without an object")
+
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object from Gemini, got {type(parsed).__name__}")
+    return parsed
+
+
+def _clean_gemini_field(key: str, value) -> str:
+    """Sanitizes a single metadata field returned by Gemini, turning nulls/placeholders into ''."""
+    if value is None or isinstance(value, (dict, list)):
+        return ""
+    s = str(value).strip()
+    if not s:
+        return ""
+    if s.lower() in _GEMINI_PLACEHOLDER_VALUES:
+        return ""
+    if key == "cover_url":
+        if not (s.startswith("http://") or s.startswith("https://")):
+            return ""
+        return s
+    # Strip Telegram handles and links/domains from text metadata
+    if key in {"title", "artist", "album", "album_artist", "genre"}:
+        s = re.sub(r'@[A-Za-z0-9_]{3,}', '', s)
+        s = strip_links_and_domains(s)
+        if s.lower() in _GEMINI_PLACEHOLDER_VALUES:
+            return ""
+    if key == "year":
+        m = re.match(r'^(\d{4}(?:-\d{2}-\d{2})?)', s)
+        return m.group(1) if m else ""
+    if key in {"track_number", "disc_number"}:
+        m = re.match(r'^(\d+(?:\s*/\s*\d+)?)', s)
+        return re.sub(r'\s+', '', m.group(1)) if m else ""
+    return s
+
+
+def _sanitize_gemini_metadata(raw: dict, allowed_keys: list[str] | None = None) -> dict:
+    """Cleans all keys of a Gemini metadata dictionary."""
+    if not isinstance(raw, dict):
+        return {}
+    cleaned = {}
+    keys = allowed_keys if allowed_keys is not None else list(raw.keys())
+    for k in keys:
+        if k in raw:
+            val = _clean_gemini_field(k, raw.get(k))
+            if val:
+                cleaned[k] = val
+    return cleaned
+
+
+def _invoke_gemini_json(
+    prompt: str,
+    fallback_models: list[str] | None = None,
+    task_label: str = "metadata",
+    timeout: int = 20,
+    allowed_keys: list[str] | None = None,
+) -> tuple[dict | None, str | None, str | None]:
+    """
+    Calls Gemini models in fallback order with REST transport, per-call timeout,
+    temporary cooldown for broken/exhausted models, and resilient JSON parsing.
+    Returns (sanitized_dict, used_model_name, error_message).
+    """
+    import time
+
+    if not is_valid_key(GEMINI_API_KEY):
+        return None, None, "Gemini API key not configured in .env"
+
+    models = [m.strip() for m in (fallback_models or DEFAULT_GEMINI_MODELS) if m and str(m).strip()]
+    if not models:
+        models = list(DEFAULT_GEMINI_MODELS)
+
+    now = time.monotonic()
+    active_models = [m for m in models if _GEMINI_MODEL_COOLDOWN.get(m, 0) <= now]
+    if not active_models:
+        # All models were in cooldown; try the configured list again
+        active_models = list(models)
+
+    last_err = None
+    for attempt, model_name in enumerate(active_models):
+        try:
+            print(f"   ↳ [Gemini API] Prompting {model_name} for {task_label}...")
+            model = genai.GenerativeModel(model_name)
+            response = model.generate_content(
+                prompt,
+                generation_config={"response_mime_type": "application/json"},
+                request_options={"timeout": timeout},
+            )
+            raw_text = _extract_gemini_response_text(response)
+            parsed = _parse_gemini_json_object(raw_text)
+            sanitized = _sanitize_gemini_metadata(parsed, allowed_keys=allowed_keys)
+            return sanitized, model_name, None
+        except Exception as e:
+            err_str = str(e)
+            last_err = f"{model_name}: {err_str}"
+            err_lower = err_str.lower()
+
+            if "429" in err_str or "quota" in err_lower or "resourceexhausted" in err_lower:
+                if "limit: 0" in err_lower or "perday" in err_lower or "daily" in err_lower:
+                    _GEMINI_MODEL_COOLDOWN[model_name] = time.monotonic() + 300
+                    print(f"   ↳ Gemini daily quota exhausted on {model_name}; skipping for 5m.")
+                elif attempt == 0 and len(active_models) == 1:
+                    print(f"   ↳ Gemini rate limit on {model_name}. Retrying in 2 seconds...")
+                    time.sleep(2)
+                    try:
+                        model = genai.GenerativeModel(model_name)
+                        response = model.generate_content(
+                            prompt,
+                            generation_config={"response_mime_type": "application/json"},
+                            request_options={"timeout": timeout},
+                        )
+                        raw_text = _extract_gemini_response_text(response)
+                        parsed = _parse_gemini_json_object(raw_text)
+                        sanitized = _sanitize_gemini_metadata(parsed, allowed_keys=allowed_keys)
+                        return sanitized, model_name, None
+                    except Exception as inner_e:
+                        last_err = f"{model_name}: {inner_e}"
+                        print(f"   ↳ Gemini retry failed on {model_name}: {inner_e}")
+                else:
+                    _GEMINI_MODEL_COOLDOWN[model_name] = time.monotonic() + 30
+                    print(f"   ↳ Gemini rate limit on {model_name}; trying next fallback model...")
+            elif "404" in err_str or "not found" in err_lower or "no longer available" in err_lower:
+                _GEMINI_MODEL_COOLDOWN[model_name] = time.monotonic() + 600
+                print(f"   ↳ Gemini model unavailable ({model_name}); skipping for 10m.")
+            elif "timeout" in err_lower or "timed out" in err_lower or "deadline" in err_lower:
+                _GEMINI_MODEL_COOLDOWN[model_name] = time.monotonic() + 90
+                print(f"   ↳ Gemini timed out on {model_name} after {timeout}s; cooling down 90s and trying next model...")
+            else:
+                print(f"   ↳ Gemini {task_label} failed on {model_name}: {err_str}")
+
+    return None, None, last_err or f"All Gemini models failed for {task_label}"
+
+
 def gemini_referee_consensus(sources, current_meta, fallback_models=None):
-    if not GEMINI_API_KEY:
+    if not is_valid_key(GEMINI_API_KEY):
         return None
-        
-    if not fallback_models:
-        fallback_models = list(DEFAULT_GEMINI_MODELS)
-        
+
     prompt = f"""
     You are an expert music metadata referee. I have fetched track metadata from multiple API sources.
     Analyze the sources and resolve any conflicts. Output a single clean, accurate metadata object.
     
-    Current File Metadata: {json.dumps(current_meta)}
-    Harvested Sources: {json.dumps(sources)}
+    Current File Metadata: {json.dumps(current_meta, ensure_ascii=False)}
+    Harvested Sources: {json.dumps(sources, ensure_ascii=False)}
     
     Rules:
     1. Prefer official studio album names over live bootleg recordings or date-named albums (e.g. '2015-05-21: Chicago Theatre').
     2. Provide a clean, specific Genre (do not leave genre empty if it can be determined from Last.fm tags or artist knowledge).
-    3. Ensure Title, Artist, Album, Album Artist, Year, and Genre are accurate and remove any website links or domains (e.g. *.com, *.ir, www.*).
-    4. Respond ONLY with a valid JSON object containing keys: 'title', 'artist', 'album', 'album_artist', 'year', 'genre', 'track_number'.
+    3. Ensure Title, Artist, Album, Album Artist, Year, and Genre are accurate and remove any website links, domains (e.g. *.com, *.ir, www.*), or Telegram handles (@...).
+    4. Use empty string "" for any field you genuinely cannot determine. Never output "null" or "None".
+    5. Respond ONLY with a valid JSON object containing keys: 'title', 'artist', 'album', 'album_artist', 'year', 'genre', 'track_number'.
     """
-    
-    import time
-    for attempt, model_name in enumerate(fallback_models):
-        try:
-            model = genai.GenerativeModel(model_name)
-            response = model.generate_content(
-                prompt,
-                generation_config={"response_mime_type": "application/json"}
-            )
-            return json.loads(response.text.strip())
-        except Exception as e:
-            if "429" in str(e) and attempt == 0 and len(fallback_models) == 1:
-                print(f"   ↳ Gemini rate limit on {model_name}. Retrying in 2 seconds...")
-                time.sleep(2)
-                try:
-                    response = model.generate_content(
-                        prompt,
-                        generation_config={"response_mime_type": "application/json"}
-                    )
-                    return json.loads(response.text.strip())
-                except Exception as inner_e:
-                    print(f"Gemini consensus referee retry error on {model_name}: {inner_e}")
-            else:
-                print(f"   ↳ Gemini consensus referee failed on {model_name}: {e}")
-                
-    return None
+
+    data, _, _ = _invoke_gemini_json(
+        prompt,
+        fallback_models=fallback_models,
+        task_label="consensus referee",
+        allowed_keys=["title", "artist", "album", "album_artist", "year", "genre", "track_number"],
+    )
+    return data
 
 # Get path to fpcalc binary
 from backend.setup_binaries import get_fpcalc_path
@@ -913,120 +1133,114 @@ def search_lyrics_fallback(title, artist):
         return {"lyrics": "", "synced_lyrics": ""}, None
 
 
-def gemini_correct_compilation(title, artist, current_album, harvested_candidates=None, fallback_models=None):
+def gemini_correct_compilation(title, artist, current_album, harvested_candidates=None, fallback_models=None, filename="", folder_name=""):
     """
-    Utilizes Gemini API to find the original artist studio album for a song matched to a compilation/live release.
+    Utilizes Gemini API to verify/correct the studio album, year, genre, track number, and clean title/artist
+    for a track (especially when matched to a compilation/live release or missing key metadata).
     """
-    if not GEMINI_API_KEY:
+    if not is_valid_key(GEMINI_API_KEY):
         return None
-        
-    if not fallback_models:
-        fallback_models = list(DEFAULT_GEMINI_MODELS)
 
     candidates_str = ""
     if harvested_candidates:
-        # Simplify candidates dictionary to avoid bloated prompts
         clean_candidates = {}
         for source, data in harvested_candidates.items():
-            if not data:
+            if not data or not isinstance(data, dict):
                 continue
             clean_candidates[source] = {}
             for k, v in data.items():
                 if k not in ["lyrics", "synced_lyrics", "spotify_id", "mbid", "release_id", "instrumental"]:
                     clean_candidates[source][k] = v
-        candidates_str = f"Here are the metadata candidate options found by other API steps in our pipeline:\n{json.dumps(clean_candidates, indent=2)}\n"
+        if clean_candidates:
+            candidates_str = f"Here are the metadata candidate options found by other API steps in our pipeline:\n{json.dumps(clean_candidates, ensure_ascii=False, indent=2)}\n"
+
+    file_hint = ""
+    if filename or folder_name:
+        file_hint = f'File context: filename="{filename}", folder="{folder_name}".\n'
 
     prompt = f"""
-    You are an expert music archivist. The song "{title}" by "{artist}" was matched to the live or compilation album "{current_album}".
-    However, I want the artist's original studio album or single release instead of the live album/compilation.
-    
-    {candidates_str}
-    Please identify the correct original studio album, album artist, release year, and genre for this song. Use the API candidate options listed above to help you find the correct original release.
-    
+    You are an expert music archivist specializing in both international and Persian/Middle Eastern music.
+    Analyze the song "{title}" by "{artist}" (currently matched album: "{current_album}").
+    {file_hint}{candidates_str}
+    Tasks:
+    1. If the album is a compilation, "Best Of", "Various Artists", live bootleg, date-named release, or missing, identify the artist's ORIGINAL studio album or official single release (e.g. "<Title> - Single" only if it was never on a studio album).
+    2. Provide clean, accurate values for title, artist, album, album_artist, year, genre, track_number, and disc_number.
+    3. Remove all download noise, website links/domains (*.com, *.ir, www.*), bitrates (320, 128kbps), and Telegram handles (@...).
+    4. Use empty string "" for any field you genuinely cannot determine. Never output "null" or "None".
+
     Respond ONLY with a valid JSON object containing these keys:
-    - 'album': the name of the original studio album or single (e.g. 'Emotion & Commotion')
-    - 'album_artist': the name of the album artist (e.g. 'Jeff Beck')
-    - 'year': the original release year (e.g. '2010')
-    - 'genre': the genre (e.g. 'Rock' or 'Jazz Fusion')
-    - 'track_number': the track number on that original album (e.g. '1', '4')
-    
+    - 'title': clean song title
+    - 'artist': clean performing artist(s)
+    - 'album': the name of the original studio album or single
+    - 'album_artist': the name of the album artist
+    - 'year': the original release year (YYYY or YYYY-MM-DD)
+    - 'genre': specific music genre (e.g. 'Rock', 'Persian Pop', 'Persian Traditional', 'Indie Rock', 'Jazz Fusion')
+    - 'track_number': the track number on that original album (e.g. '1' or '04/12')
+    - 'disc_number': disc number (e.g. '1')
+
     Do not write any markdown styling, formatting, or extra text. Just the raw JSON.
     """
-    
-    import time
-    for attempt, model_name in enumerate(fallback_models):
-        try:
-            print(f"   ↳ [Gemini API] Prompting {model_name} for compilation cleanup...")
-            model = genai.GenerativeModel(model_name)
-            response = model.generate_content(
-                prompt,
-                generation_config={"response_mime_type": "application/json"}
-            )
-            data = json.loads(response.text.strip())
-            return data
-        except Exception as e:
-            if "429" in str(e) and attempt == 0 and len(fallback_models) == 1:
-                print(f"   ↳ Gemini rate limit on {model_name}. Retrying in 2 seconds...")
-                time.sleep(2)
-                try:
-                    response = model.generate_content(
-                        prompt,
-                        generation_config={"response_mime_type": "application/json"}
-                    )
-                    return json.loads(response.text.strip())
-                except Exception as inner_e:
-                    print(f"Gemini compilation correction retry failed on {model_name}: {inner_e}")
-            else:
-                print(f"   ↳ Gemini compilation correction failed on {model_name}: {str(e)}")
-                
-    return None    
-    return None
+
+    data, _, _ = _invoke_gemini_json(
+        prompt,
+        fallback_models=fallback_models,
+        task_label="referee & compilation cleanup",
+        allowed_keys=["title", "artist", "album", "album_artist", "year", "genre", "track_number", "disc_number"],
+    )
+    return data
 
 
 # --- GEMINI FALLBACK METADATA SEARCH ---
 
-def gemini_extract_metadata(filename, folder_name="", file_tags=None, fallback_models=None):
+def gemini_extract_metadata(filename, folder_name="", file_tags=None, fallback_models=None, manual_query=""):
     """
-    Utilizes Gemini API to extract clean tags from a messy filename and directory name.
+    Utilizes Gemini API to identify clean song metadata from messy filenames, folder paths,
+    and existing embedded tags (including Persian/Middle Eastern & international tracks).
     """
-    if not GEMINI_API_KEY:
+    if not is_valid_key(GEMINI_API_KEY):
         return None, "Gemini API key not configured in .env"
-        
-    if not fallback_models:
-        fallback_models = list(DEFAULT_GEMINI_MODELS)
-        
+
+    compact_tags = {}
+    if isinstance(file_tags, dict):
+        for k in ("title", "artist", "album", "album_artist", "year", "track_number", "disc_number", "genre"):
+            val = file_tags.get(k)
+            if val:
+                compact_tags[k] = val
+
+    query_line = f'\n    - User Search Hint: "{manual_query}"' if manual_query else ""
+
     prompt = f"""
-    You are an expert music archivist. I have a music file with a messy file name and folder path.
-    I need you to parse them and output clean metadata.
-    
+    You are an expert music archivist and metadata tagger specializing in both international and Persian/Middle Eastern music.
+    Identify this audio file and output clean, accurate metadata tags.
+
     Input Details:
-    - Filename: "{filename}"
-    - Folder Name: "{folder_name}"
-    - Current File Tags: {json.dumps(file_tags) if file_tags else 'None'}
-    
+    - Filename: {json.dumps(filename, ensure_ascii=False)}
+    - Folder Name: {json.dumps(folder_name, ensure_ascii=False)}
+    - Current File Tags: {json.dumps(compact_tags, ensure_ascii=False) if compact_tags else 'None'}{query_line}
+
     Rules:
-    1. Deduce the correct Title, Artist, Album, Year, and Genre.
-    2. Clean up any download noise, website links, or domains (e.g. '128kbps', 'Official Video', '*.com', '*.ir', 'www.*', 'MP3', brackets, hyphens).
-    3. If you aren't sure, provide your best guess based on web music knowledge.
-    4. Respond ONLY with a valid JSON object containing these keys: 'title', 'artist', 'album', 'year', 'genre'. Do not write markdown tags around the JSON.
+    1. Cross-check the filename against the current file tags:
+       - If the filename clearly names a specific artist/song and the current tags are empty, belong to a different song, or contain spam/handles (e.g. @RapRelease, UpMusics, Music-fa.com, 320, 128), trust the filename and identify the real song.
+       - If the filename is just a random/numeric ID (e.g. "4_5915808612579548590.m4a" or UUID), rely on the current file tags.
+       - If a User Search Hint is provided, prioritize it.
+    2. Strip ALL download noise: website links/domains (*.com, *.ir, www.*), Telegram handles (@...), bitrates (320, 128kbps), "Official Video", "UpMusics", leading track prefixes (e.g. "04 - ", "1_4 - "), and file extensions.
+    3. Prefer the artist's ORIGINAL studio album or official single release over compilations or bootlegs (unless the track itself is genuinely a Live/Bazm/Remix version).
+    4. Use clean standard transliteration for Latin-script Persian names (e.g. "Sami Beigi", "Mohsen Chavoshi", "Shadmehr Aghili", "Alireza Ghorbani").
+    5. Use empty string "" for any field you genuinely cannot determine. Never output "null" or "None".
+    6. Respond ONLY with a valid JSON object containing these exact keys:
+       'title', 'artist', 'album', 'album_artist', 'year', 'track_number', 'disc_number', 'genre'.
+       Do not wrap the JSON in markdown fences.
     """
-    
-    for model_name in fallback_models:
-        try:
-            print(f"   ↳ [Gemini API] Prompting {model_name} for filename extraction...")
-            model = genai.GenerativeModel(model_name)
-            response = model.generate_content(
-                prompt,
-                generation_config={"response_mime_type": "application/json"}
-            )
-            
-            metadata = json.loads(response.text.strip())
-            return metadata, None
-            
-        except Exception as e:
-            print(f"   ↳ Gemini extraction failed on {model_name}: {str(e)}")
-            
-    return None, "All Gemini models in fallback list failed"
+
+    data, _, err = _invoke_gemini_json(
+        prompt,
+        fallback_models=fallback_models,
+        task_label="filename & metadata extraction",
+        allowed_keys=["title", "artist", "album", "album_artist", "year", "track_number", "disc_number", "genre"],
+    )
+    if err or not data:
+        return None, err or "All Gemini models in fallback list failed"
+    return data, None
 
 # --- NEW EXTENDED PIPELINE APIS ---
 
@@ -1159,55 +1373,81 @@ def get_theaudiodb_data(artist, album):
 
 # --- GEMINI FINAL AGGREGATOR ---
 
-def gemini_final_aggregator(harvested_data, priority_list, fallback_models=None):
-    if not GEMINI_API_KEY:
+def gemini_final_aggregator(harvested_data, priority_list, fallback_models=None, file_context=None):
+    if not is_valid_key(GEMINI_API_KEY):
         return None, "Gemini API key not configured"
-        
-    if not fallback_models:
-        fallback_models = list(DEFAULT_GEMINI_MODELS)
-        
+
     # Simplify the harvested data so we don't blow up context limits
-    # We'll drop base64 strings or gigantic metadata fields and keep only relevant fields
     clean_harvested = {}
-    for source, data in harvested_data.items():
-        if not data:
+    valid_cover_urls = set()
+    for source, data in (harvested_data or {}).items():
+        if not data or not isinstance(data, dict):
             continue
         clean_harvested[source] = {}
         for k, v in data.items():
             if k not in ["lyrics", "synced_lyrics", "spotify_id", "mbid", "release_id", "instrumental"]:
                 clean_harvested[source][k] = v
-                
+                if k == "cover_url" and isinstance(v, str) and v.startswith(("http://", "https://")):
+                    valid_cover_urls.add(v.strip())
+
+    # Include compact file context so Gemini can still identify the track when harvested_data is empty
+    # or detect when an API returned a completely wrong song.
+    compact_context = {}
+    if isinstance(file_context, dict):
+        for key in ("filename", "folder_name", "manual_query"):
+            if file_context.get(key):
+                compact_context[key] = file_context[key]
+        if isinstance(file_context.get("existing_tags"), dict):
+            compact_context["existing_tags"] = {
+                k: v for k, v in file_context["existing_tags"].items()
+                if k in ("title", "artist", "album", "album_artist", "year", "track_number", "disc_number", "genre") and v
+            }
+        if isinstance(file_context.get("proposed_metadata"), dict):
+            compact_context["current_best"] = {
+                k: v for k, v in file_context["proposed_metadata"].items()
+                if k in ("title", "artist", "album", "album_artist", "year", "track_number", "disc_number", "genre", "bpm", "key", "cover_url") and v
+            }
+            cur_cov = file_context["proposed_metadata"].get("cover_url")
+            if isinstance(cur_cov, str) and cur_cov.startswith(("http://", "https://")):
+                valid_cover_urls.add(cur_cov.strip())
+
     prompt = f"""
-    You are an expert music archivist AI. Your job is to consolidate raw metadata from multiple APIs into one perfect, highly-accurate final metadata block for an audio file.
-    
-    Here is the data collected from various APIs:
-    {json.dumps(clean_harvested, indent=2)}
-    
-    The user has specified the following priority order for data accuracy (1 is highest priority):
+    You are an expert music archivist AI specializing in both international and Persian/Middle Eastern music.
+    Your job is to consolidate raw metadata from multiple APIs and the local file context into one accurate final metadata block for an audio file.
+
+    Local File Context:
+    {json.dumps(compact_context, ensure_ascii=False, indent=2)}
+
+    Data Collected From APIs:
+    {json.dumps(clean_harvested, ensure_ascii=False, indent=2)}
+
+    User Priority Order (1 is highest priority):
     {priority_list}
-    
+
     Rules:
-    1. Resolve conflicts based on the priority order. If the highest priority source has a field, use it.
-    2. If the highest priority source is missing a field, fall back to the next highest priority source that has it.
-    3. Ensure title casing is perfectly clean and remove any website links or domains (e.g. *.com, *.ir, www.*).
-    4. Keep the highest resolution cover art URL (typically iTunes 1000x1000 or Cover Art Archive).
-    5. Preserve detailed track numbers (e.g. '02/12' containing total tracks) and disc numbers (e.g. '1/2' containing total discs) if they are present in the source candidate data.
-    6. If a full date (YYYY-MM-DD) is available in a high-priority source, preserve it in the 'year' field rather than simplifying it to YYYY.
-    7. Output ONLY a raw JSON object containing these keys: 'title', 'artist', 'album', 'album_artist', 'year', 'track_number', 'disc_number', 'genre', 'cover_url', 'bpm', 'key'.
-    8. Do not include markdown tags.
+    1. First verify whether the API results actually match the song in Local File Context (filename / existing tags / manual_query). If an API returned a completely wrong song, ignore that wrong API result and identify the true song from Local File Context + your music knowledge.
+    2. If Data Collected From APIs is empty, identify the song directly from Local File Context.
+    3. Among valid matching API results, resolve conflicts based on the priority order and prefer the original studio album/single over compilations or bootlegs.
+    4. Ensure clean casing and remove all website links/domains (*.com, *.ir, www.*), bitrates (320, 128kbps), and Telegram handles (@...).
+    5. For 'cover_url', ONLY choose an exact URL from Data Collected From APIs (prefer highest resolution, e.g. iTunes 1000x1000 or Cover Art Archive). NEVER invent or guess a URL; use "" if none is present.
+    6. Preserve detailed track numbers (e.g. '02/12') and disc numbers (e.g. '1/2') if present in matching candidate data.
+    7. If a full date (YYYY-MM-DD) is available in a high-priority matching source, preserve it in 'year'; otherwise use YYYY.
+    8. Use empty string "" for unknown fields. Never output "null" or "None".
+    9. Output ONLY a raw JSON object containing these keys: 'title', 'artist', 'album', 'album_artist', 'year', 'track_number', 'disc_number', 'genre', 'cover_url', 'bpm', 'key'.
+    10. Do not include markdown fences.
     """
-    
-    for model_name in fallback_models:
-        try:
-            print(f"   ↳ [Gemini API] Executing final metadata render using {model_name}...")
-            model = genai.GenerativeModel(model_name)
-            response = model.generate_content(
-                prompt,
-                generation_config={"response_mime_type": "application/json"}
-            )
-            metadata = json.loads(response.text.strip())
-            return metadata, None
-        except Exception as e:
-            print(f"   ↳ Gemini Final Aggregator failed on {model_name}: {str(e)}")
-            
-    return None, "All Gemini models failed for final aggregator"
+
+    metadata, _, err = _invoke_gemini_json(
+        prompt,
+        fallback_models=fallback_models,
+        task_label="final metadata aggregation",
+        allowed_keys=["title", "artist", "album", "album_artist", "year", "track_number", "disc_number", "genre", "cover_url", "bpm", "key"],
+    )
+    if err or not metadata:
+        return None, err or "All Gemini models failed for final aggregator"
+
+    # Guard against hallucinated cover URLs: only allow URLs actually seen in harvested sources
+    if metadata.get("cover_url") and metadata["cover_url"] not in valid_cover_urls:
+        metadata.pop("cover_url", None)
+
+    return metadata, None
