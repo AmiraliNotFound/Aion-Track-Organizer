@@ -2572,9 +2572,7 @@ export default function App() {
                         </span>
                       )}
 
-                      {file.tags.title ? (
-                        <span className="badge badge-identified">Identified</span>
-                      ) : (
+                      {!file.tags.title && (
                         <span className="badge badge-unidentified">Missing Tags</span>
                       )}
                       
