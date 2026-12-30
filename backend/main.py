@@ -1258,7 +1258,7 @@ def resolve_and_embed_endpoint(req: ResolveAndEmbedRequest):
     embedded = 0
     skipped = 0
     failed = 0
-    min_conf = float(req.min_confidence if req.min_confidence is not None else 55.0)
+    min_conf = float(req.min_confidence if req.min_confidence is not None else 40.0)
 
     for fp in req.file_paths:
         if not os.path.exists(fp):

@@ -1213,9 +1213,12 @@ export default function App() {
       return;
     }
 
+    const targets = [...selectedOrganizerFiles];
+
     // Release active playback handle if any selected file is currently playing
-    if (playingFile && selectedOrganizerFiles.includes(playingFile.file_path)) {
+    if (playingFile && targets.includes(playingFile.file_path)) {
       stopAudioPlayer();
+      await new Promise(resolve => setTimeout(resolve, 150));
     }
 
     batchPausedRef.current = false;
@@ -1224,16 +1227,17 @@ export default function App() {
     setBatchState('saving');
     setBatchProgress({
       current: 0,
-      total: selectedOrganizerFiles.length,
+      total: targets.length,
       text: 'Resolving official metadata & embedding...'
     });
 
     let count = 0;
     let embeddedCount = 0;
     let skippedCount = 0;
+    let firstError = '';
     const succeededPaths = [];
 
-    for (const filePath of selectedOrganizerFiles) {
+    for (const filePath of targets) {
       await waitIfPaused();
       if (batchStoppedRef.current) break;
 
@@ -1242,7 +1246,7 @@ export default function App() {
       setBatchProgress(prev => ({
         ...prev,
         current: count,
-        text: `Resolving & embedding (${count}/${selectedOrganizerFiles.length}): ${shortName}`
+        text: `Resolving & embedding (${count}/${targets.length}): ${shortName}`
       }));
 
       const controller = new AbortController();
@@ -1257,7 +1261,7 @@ export default function App() {
             file_paths: [filePath],
             resolver_mode: resolverMode,
             fallback_to_pipeline: true,
-            min_confidence: 45.0,
+            min_confidence: 40.0,
             organize: organizeEnabled,
             organize_pattern: organizePattern || '{artist} - {title}',
             output_directory: customOutDir || null,
@@ -1269,17 +1273,23 @@ export default function App() {
           })
         });
         const data = await res.json().catch(() => ({}));
+        const r0 = (data.results && data.results[0]) || {};
         if (res.ok && data.embedded > 0) {
           embeddedCount++;
-          const r0 = (data.results && data.results[0]) || {};
           succeededPaths.push(filePath);
           markFileModified(r0.saved_path || filePath, filePath);
         } else {
           skippedCount++;
+          if (!firstError) {
+            firstError = r0.error || data.detail || `HTTP ${res.status}`;
+          }
+          console.warn(`Batch resolve-and-embed skipped ${shortName}:`, r0.error || data.detail);
         }
       } catch (err) {
         if (err.name === 'AbortError') break;
         skippedCount++;
+        if (!firstError) firstError = err.message || 'Network error';
+        console.error(`Batch resolve-and-embed error for ${shortName}:`, err);
       } finally {
         if (batchAbortControllerRef.current === controller) {
           batchAbortControllerRef.current = null;
@@ -1302,19 +1312,31 @@ export default function App() {
         succeededPaths.forEach(p => delete next[p]);
         return next;
       });
-      await performScan(scanPath);
+      if (selectedFile && succeededPaths.includes(selectedFile.file_path)) {
+        setSelectedFile(null);
+        setEditedMeta(null);
+        setEditedFileStem('');
+      }
+      if (scanPath) {
+        await performScan(scanPath);
+      }
     }
 
     if (wasStopped) {
       showStatus(`Stopped: embedded official metadata into ${embeddedCount} track(s)`, 'warning');
     } else if (embeddedCount > 0) {
       showStatus(
-        `Embedded official metadata into ${embeddedCount} of ${selectedOrganizerFiles.length} track(s)` +
+        `Embedded official metadata into ${embeddedCount} of ${targets.length} track(s)` +
         (skippedCount > 0 ? ` (${skippedCount} skipped)` : ''),
         'success'
       );
     } else {
-      showStatus('No tracks met the confidence threshold for auto-embedding. Try previewing individually.', 'warning');
+      showStatus(
+        firstError
+          ? `Could not auto-embed selected tracks: ${firstError}`
+          : 'No tracks met the confidence threshold for auto-embedding. Try previewing individually.',
+        'warning'
+      );
     }
   };
 
@@ -1328,6 +1350,7 @@ export default function App() {
     // Release any active playback handle before writing/moving files on Windows
     if (playingFile && filesToSave.includes(playingFile.file_path)) {
       stopAudioPlayer();
+      await new Promise(resolve => setTimeout(resolve, 150));
     }
     
     batchPausedRef.current = false;
@@ -1369,8 +1392,8 @@ export default function App() {
         const payload = {
           file_path: filePath,
           metadata: mergedMetadata,
-          cover_url: mergedMetadata.cover_url || null,
-          organize: true,
+          cover_url: fixOptions.cover ? (mergedMetadata.cover_url || null) : null,
+          organize: Boolean(organizeEnabled && fixOptions.metadata),
           organize_pattern: organizeEnabled
             ? (organizePattern || "{artist}/{album} ({year})/{track_number:02d} - {title}")
             : "{artist} - {title}",
