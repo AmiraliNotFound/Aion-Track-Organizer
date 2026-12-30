@@ -64,12 +64,33 @@ def annotate_existing_in_library(
     if not results:
         return 0
 
-    norm_results = []
     for item in results:
         item["already_exists"] = False
         item["already_downloaded"] = False
         item["existing_path"] = ""
         item["existing_source"] = ""
+
+    # Fast path: Native multi-core Go library matcher (checks filenames + embedded ID3/FLAC/MP4 tags)
+    try:
+        from backend.fast_scanner import fast_match_library
+        native = fast_match_library(results, search_dirs)
+        if native and native.get("success"):
+            matches = native.get("matches") or {}
+            matched_count = 0
+            for idx_str, hit in matches.items():
+                idx = int(idx_str)
+                if 0 <= idx < len(results):
+                    results[idx]["already_exists"] = True
+                    results[idx]["already_downloaded"] = True
+                    results[idx]["existing_path"] = hit.get("existing_path") or ""
+                    results[idx]["existing_source"] = hit.get("existing_source") or ""
+                    matched_count += 1
+            return matched_count
+    except Exception:
+        pass
+
+    norm_results = []
+    for item in results:
         na = normalize_match_text(item.get("artist") or "")
         nt = normalize_match_text(item.get("title") or "")
         norm_results.append((item, na, nt))

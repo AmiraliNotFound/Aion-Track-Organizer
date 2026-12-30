@@ -115,3 +115,76 @@ def fast_hash_files(file_paths: List[str]) -> Optional[Dict[str, str]]:
     except Exception as e:
         print(f"[fast_scanner] Native Go hash fallback: {e}")
         return None
+
+
+def fast_find_duplicates(file_paths: List[str]) -> Optional[Dict[str, Any]]:
+    """
+    Runs multi-core duplicate detection (exact SHA-256 + Artist/Title + filename stem)
+    using the native Go binary via stdin JSON. Returns None on fallback.
+    """
+    exe = get_native_scanner_path()
+    if not exe or not file_paths:
+        return None
+    try:
+        payload = json.dumps({"file_paths": file_paths})
+        proc = subprocess.run(
+            [exe, "duplicates"],
+            input=payload,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            **_subprocess_no_window_kwargs(),
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        data = json.loads(proc.stdout)
+        if isinstance(data, dict) and data.get("success"):
+            return data
+    except Exception as e:
+        print(f"[fast_scanner] Native Go duplicates fallback: {e}")
+    return None
+
+
+def fast_match_library(
+    results: List[Dict[str, Any]],
+    search_dirs: List[tuple],
+) -> Optional[Dict[str, Any]]:
+    """
+    Matches Downloader results against local music directories (checking both
+    filenames and embedded ID3/FLAC/MP4 tags in parallel) using the native Go binary.
+    """
+    exe = get_native_scanner_path()
+    if not exe or not results or not search_dirs:
+        return None
+    try:
+        payload = json.dumps({
+            "results": [
+                {"index": idx, "artist": item.get("artist") or "", "title": item.get("title") or ""}
+                for idx, item in enumerate(results)
+            ],
+            "search_dirs": [
+                {"dir": d, "label": lbl}
+                for d, lbl in search_dirs
+                if d and os.path.isdir(d)
+            ],
+        })
+        proc = subprocess.run(
+            [exe, "match-library"],
+            input=payload,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            **_subprocess_no_window_kwargs(),
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        data = json.loads(proc.stdout)
+        if isinstance(data, dict) and data.get("success"):
+            return data
+    except Exception as e:
+        print(f"[fast_scanner] Native Go match-library fallback: {e}")
+    return None

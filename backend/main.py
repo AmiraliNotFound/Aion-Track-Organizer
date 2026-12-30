@@ -33,7 +33,11 @@ from backend.lyrics_engine import (
     lrc_to_plain,
     export_lrc_sidecar,
 )
-from backend.fast_scanner import fast_scan_directories, fast_hash_files
+from backend.fast_scanner import (
+    fast_scan_directories,
+    fast_hash_files,
+    fast_find_duplicates,
+)
 from backend.apis import (
     generate_fingerprint,
     lookup_acoustid,
@@ -1607,7 +1611,12 @@ def find_duplicates_endpoint(req: FindDuplicatesRequest):
     """
     Detects duplicate audio files by exact content hash, matching Artist+Title tags,
     or duplicate filename patterns, and recommends which copy to keep.
+    Uses the native multi-core Go binary when available, with Python fallback.
     """
+    native = fast_find_duplicates(req.file_paths)
+    if native and native.get("success"):
+        return native
+
     items = []
     seen_abs = set()
     for raw_path in req.file_paths:

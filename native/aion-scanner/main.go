@@ -318,7 +318,7 @@ func runHash(args []string) {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "Usage: aion-scanner <scan|hash> [args...]")
+		fmt.Fprintln(os.Stderr, "Usage: aion-scanner <scan|hash|duplicates|match-library> [args...]")
 		os.Exit(1)
 	}
 	switch os.Args[1] {
@@ -326,6 +326,10 @@ func main() {
 		runScan(os.Args[2:])
 	case "hash":
 		runHash(os.Args[2:])
+	case "duplicates":
+		runDuplicatesStdin()
+	case "match-library":
+		runMatchLibraryStdin()
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown subcommand: %s\n", os.Args[1])
 		os.Exit(1)
