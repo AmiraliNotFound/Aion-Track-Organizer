@@ -3018,3 +3018,42 @@ input[type="checkbox"]:disabled {
   background: var(--color-input);
   border: 1px solid var(--color-rule);
 }
+
+/* Smart Playlist Song Finder */
+.mp-playlist-finder {
+  padding: 0.85rem;
+  margin-bottom: 0.65rem;
+  border-radius: var(--radius-card);
+  background: var(--color-paper-2);
+  border: 1px solid var(--color-accent-border);
+}
+
+.mp-finder-filters {
+  display: grid;
+  grid-template-columns: 1fr 1fr 0.75fr;
+  gap: 0.5rem;
+}
+
+.mp-finder-results {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding-right: 0.25rem;
+}
+
+.mp-finder-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.38rem 0.55rem;
+  border-radius: var(--radius-part);
+  background: var(--color-input);
+  border: 1px solid var(--color-rule-subtle);
+}
+
+.mp-finder-row:hover {
+  border-color: var(--color-rule-strong);
+  background: var(--color-hover);
+}

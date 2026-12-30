@@ -826,6 +826,50 @@ export default function App() {
   const [revealedApiKeys, setRevealedApiKeys] = useState({});
   const [isSavingApiKeys, setIsSavingApiKeys] = useState(false);
   const [apiKeysEnvPath, setApiKeysEnvPath] = useState('');
+  const [defaultOrganizerDraft, setDefaultOrganizerDraft] = useState('');
+  const [defaultDownloadDraft, setDefaultDownloadDraft] = useState('');
+  const [defaultLibraryDraft, setDefaultLibraryDraft] = useState('');
+  const [isSavingDefaults, setIsSavingDefaults] = useState(false);
+
+  const fetchDefaultDirsConfig = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/config/defaults`);
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setDefaultOrganizerDraft(data.custom_organizer_dir || '');
+        setDefaultDownloadDraft(data.custom_download_dir || data.default_output_dir || '');
+        setDefaultLibraryDraft(data.custom_library_dir || data.default_library_dir || '');
+      }
+    } catch {}
+  };
+
+  const handleSaveDefaultDirs = async () => {
+    setIsSavingDefaults(true);
+    try {
+      const res = await fetch(`${API_BASE}/config/defaults`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          organizer_dir: defaultOrganizerDraft,
+          download_dir: defaultDownloadDraft,
+          library_dir: defaultLibraryDraft,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        if (data.default_scan_dir) setScanPath(data.default_scan_dir);
+        if (data.default_output_dir) setDownloadOutputDir(data.default_output_dir);
+        if (data.default_library_dir !== undefined) setLibraryCheckDir(data.default_library_dir);
+        showStatus('Default directories saved & applied!', 'success');
+      } else {
+        showStatus(data.detail || 'Failed to save default directories', 'error');
+      }
+    } catch {
+      showStatus('Network error while saving default directories', 'error');
+    } finally {
+      setIsSavingDefaults(false);
+    }
+  };
 
   const fetchApiKeys = async () => {
     try {
@@ -932,6 +976,7 @@ export default function App() {
       try {
         await fetchProviderStatuses();
         await fetchApiKeys();
+        await fetchDefaultDirsConfig();
 
         // Fetch active model
         const configRes = await fetch(`${API_BASE}/gemini/config`);
@@ -4714,7 +4759,106 @@ export default function App() {
                 const tokens = ['{artist}', '{album}', '{year}', '{track_number:02d}', '{title}'];
 
                 return (
-                  <div className="settings-card">
+                  <div className="flex flex-col gap-4">
+                    {/* Default Directories Card */}
+                    <div className="settings-card">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="settings-card-title flex items-center gap-2">
+                          <FolderOpen size={15} /> Default Directories
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-primary text-xs"
+                          style={{ padding: '0.35rem 0.75rem' }}
+                          onClick={handleSaveDefaultDirs}
+                          disabled={isSavingDefaults}
+                        >
+                          <Save size={12} /> {isSavingDefaults ? 'Saving...' : 'Save Defaults'}
+                        </button>
+                      </div>
+                      <p className="text-xs text-secondary">
+                        Choose your default folders for the Organizer and Downloader tabs. Saved privately on this PC.
+                      </p>
+
+                      <div className="flex flex-col gap-3">
+                        <div className="meta-field">
+                          <label>Default Organizer Folder (leave empty to use the app&apos;s own folder)</label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              className="detail-input text-xs flex-1"
+                              placeholder="Auto (same folder as Aion-Track-Organizer.exe)"
+                              value={defaultOrganizerDraft}
+                              onChange={(e) => setDefaultOrganizerDraft(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn-xs flex-shrink-0"
+                              disabled={isBrowsingFolder}
+                              onClick={() =>
+                                browseForFolder(defaultOrganizerDraft || scanPath, 'Select Default Organizer Folder', (chosen) => {
+                                  if (chosen) setDefaultOrganizerDraft(chosen);
+                                })
+                              }
+                            >
+                              <FolderOpen size={12} /> Browse
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="meta-field">
+                          <label>Default Downloader &quot;Save to&quot; Folder</label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              className="detail-input text-xs flex-1"
+                              placeholder="e.g. D:\MUSICS\New_To_Add"
+                              value={defaultDownloadDraft}
+                              onChange={(e) => setDefaultDownloadDraft(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn-xs flex-shrink-0"
+                              disabled={isBrowsingFolder}
+                              onClick={() =>
+                                browseForFolder(defaultDownloadDraft || scanPath, 'Select Default Download Folder', (chosen) => {
+                                  if (chosen) setDefaultDownloadDraft(chosen);
+                                })
+                              }
+                            >
+                              <FolderOpen size={12} /> Browse
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="meta-field">
+                          <label>Default Music Library Folder (used to detect existing songs)</label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              className="detail-input text-xs flex-1"
+                              placeholder="e.g. D:\MUSICS"
+                              value={defaultLibraryDraft}
+                              onChange={(e) => setDefaultLibraryDraft(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn-xs flex-shrink-0"
+                              disabled={isBrowsingFolder}
+                              onClick={() =>
+                                browseForFolder(defaultLibraryDraft || scanPath, 'Select Default Library Folder', (chosen) => {
+                                  if (chosen) setDefaultLibraryDraft(chosen);
+                                })
+                              }
+                            >
+                              <FolderOpen size={12} /> Browse
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="settings-card">
                     <div className="settings-card-title">File Organization & Naming</div>
                     <div className="text-xs text-secondary mb-3">
                       Configure folder structure and file renaming when applying tags. Batch apply renames files automatically using your pattern when enabled, or <code>{'{artist} - {title}'}</code> otherwise.
@@ -4790,6 +4934,7 @@ export default function App() {
                           {previewBase}{samplePattern}.mp3
                         </div>
                       </div>
+                    </div>
                     </div>
                   </div>
                 );

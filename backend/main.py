@@ -2284,12 +2284,86 @@ def _get_exe_dir() -> str:
     return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 
+def _default_organizer_dir() -> str:
+    env_dir = (os.getenv("AION_ORGANIZER_DIR") or "").strip()
+    if env_dir and os.path.isdir(env_dir):
+        return env_dir
+    return _get_exe_dir()
+
+
 @app.get("/api/config/defaults")
 def get_config_defaults():
-    """Returns default directory paths (Organizer defaults to the directory where the exe is run)."""
+    """Returns default directory paths (honors user overrides in .env, else sensible defaults)."""
     return {
         "success": True,
-        "default_scan_dir": _get_exe_dir(),
+        "default_scan_dir": _default_organizer_dir(),
+        "default_output_dir": _default_download_dir(),
+        "default_library_dir": _default_library_dir(),
+        "custom_organizer_dir": (os.getenv("AION_ORGANIZER_DIR") or "").strip(),
+        "custom_download_dir": (os.getenv("AION_DOWNLOAD_DIR") or "").strip(),
+        "custom_library_dir": (os.getenv("AION_LIBRARY_DIR") or "").strip(),
+        "env_path": _resolve_env_file_path(),
+    }
+
+
+class DefaultsUpdateRequest(BaseModel):
+    organizer_dir: Optional[str] = ""
+    download_dir: Optional[str] = ""
+    library_dir: Optional[str] = ""
+
+
+@app.post("/api/config/defaults")
+def save_config_defaults(req: DefaultsUpdateRequest):
+    """Persists user-configured default directories to local .env and applies live."""
+    updates = {
+        "AION_ORGANIZER_DIR": (req.organizer_dir or "").strip(),
+        "AION_DOWNLOAD_DIR": (req.download_dir or "").strip(),
+        "AION_LIBRARY_DIR": (req.library_dir or "").strip(),
+    }
+    env_path = _resolve_env_file_path()
+    os.makedirs(os.path.dirname(env_path), exist_ok=True)
+
+    existing_lines = []
+    if os.path.isfile(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            existing_lines = f.readlines()
+
+    handled = set()
+    new_lines = []
+    for line in existing_lines:
+        stripped = line.strip()
+        matched_key = None
+        for k in updates:
+            if stripped.startswith(f"{k}="):
+                matched_key = k
+                break
+        if matched_key is not None:
+            handled.add(matched_key)
+            val = updates[matched_key]
+            if val:
+                new_lines.append(f"{matched_key}={val}\n")
+        else:
+            new_lines.append(line)
+
+    for k, val in updates.items():
+        if k not in handled and val:
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] += "\n"
+            new_lines.append(f"{k}={val}\n")
+
+    with open(env_path, "w", encoding="utf-8") as f:
+        f.writelines(new_lines)
+
+    for k, val in updates.items():
+        if val:
+            os.environ[k] = val
+        else:
+            os.environ.pop(k, None)
+
+    return {
+        "success": True,
+        "env_path": env_path,
+        "default_scan_dir": _default_organizer_dir(),
         "default_output_dir": _default_download_dir(),
         "default_library_dir": _default_library_dir(),
     }

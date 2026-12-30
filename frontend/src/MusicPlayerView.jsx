@@ -105,10 +105,26 @@ export default function MusicPlayerView({
   const [coverBustMap, setCoverBustMap] = useState({});
   const [selectedPaths, setSelectedPaths] = useState([]);
   const [isBatchPlayerBusy, setIsBatchPlayerBusy] = useState(false);
+
+  // Smart Playlist Song Finder state
+  const [showPlaylistFinder, setShowPlaylistFinder] = useState(false);
+  const [finderQuery, setFinderQuery] = useState('');
+  const [finderArtists, setFinderArtists] = useState('');
+  const [finderGenres, setFinderGenres] = useState('');
+  const [finderYear, setFinderYear] = useState('');
+  const [finderSelected, setFinderSelected] = useState([]);
+
   const activeLyricRef = useRef(null);
 
   useEffect(() => {
     setSelectedPaths([]);
+    setFinderSelected([]);
+    if (activeCategory === 'playlist' && selectedGroup) {
+      const pl = playlists.find((p) => p.id === selectedGroup);
+      setShowPlaylistFinder(Boolean(pl && pl.tracks.length === 0));
+    } else {
+      setShowPlaylistFinder(false);
+    }
   }, [activeCategory, selectedGroup]);
 
   // Persist source dirs
@@ -226,6 +242,167 @@ export default function MusicPlayerView({
     if (selectedGroup === plId) setSelectedGroup('');
     showStatus('Playlist deleted', 'info');
   };
+
+  const addTracksToPlaylist = (plId, filePaths) => {
+    if (!plId || !Array.isArray(filePaths) || filePaths.length === 0) return;
+    let addedCount = 0;
+    const next = playlists.map((pl) => {
+      if (pl.id !== plId) return pl;
+      const existing = new Set(pl.tracks);
+      const toAdd = filePaths.filter((p) => !existing.has(p));
+      addedCount = toAdd.length;
+      return { ...pl, tracks: [...pl.tracks, ...toAdd] };
+    });
+    if (addedCount > 0) {
+      persistPlaylists(next);
+      setFinderSelected((prev) => prev.filter((p) => !filePaths.includes(p)));
+      showStatus(`Added ${addedCount} song${addedCount === 1 ? '' : 's'} to playlist`, 'success');
+    } else {
+      showStatus('Selected song(s) are already in this playlist', 'info');
+    }
+  };
+
+  // Known genres in library (used to smartly recognize genre terms in natural-language search)
+  const knownGenreTokens = useMemo(() => {
+    const set = new Set();
+    tracks.forEach((t) => {
+      const g = (t.tags?.genre || '').trim().toLowerCase();
+      if (g) {
+        set.add(g);
+        g.split(/[,/&;|]+/).forEach((part) => {
+          const p = part.trim();
+          if (p.length >= 2) set.add(p);
+        });
+      }
+    });
+    ['pop', 'rock', 'rap', 'hip hop', 'hip-hop', 'indie', 'jazz', 'classical', 'electronic', 'folk', 'metal', 'blues', 'r&b', 'country', 'persian', 'acoustic', 'ambient', 'soundtrack', 'instrumental', 'alternative', 'dance', 'house', 'chill'].forEach((g) => set.add(g));
+    return set;
+  }, [tracks]);
+
+  const splitMultiTerms = (raw) =>
+    String(raw || '')
+      .split(/\s*(?:,|;|\band\b|\bor\b|&|\|)\s*/i)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+
+  // Smart Playlist Song Finder matching engine
+  const playlistFinderMatches = useMemo(() => {
+    if (activeCategory !== 'playlist' || !selectedGroup || !showPlaylistFinder) return [];
+    const pl = playlists.find((p) => p.id === selectedGroup);
+    const inPlaylistSet = new Set(pl?.tracks || []);
+
+    const artistTerms = splitMultiTerms(finderArtists);
+    const genreTerms = splitMultiTerms(finderGenres);
+    const keywordTerms = [];
+    let yearSpec = (finderYear || '').trim();
+
+    const rawQ = (finderQuery || '').trim();
+    if (rawQ) {
+      let remaining = rawQ;
+
+      // 1. Parse explicit prefixes: artist:..., genre:..., year:...
+      remaining = remaining.replace(/\b(artist|singer|genre|year)\s*:\s*("([^"]+)"|([^\s]+))/gi, (_, key, _full, quoted, plain) => {
+        const val = (quoted || plain || '').trim();
+        const k = key.toLowerCase();
+        if (k === 'artist' || k === 'singer') artistTerms.push(...splitMultiTerms(val));
+        else if (k === 'genre') genreTerms.push(...splitMultiTerms(val));
+        else if (k === 'year' && !yearSpec) yearSpec = val;
+        return ' ';
+      });
+
+      // 2. Parse natural-language artist clause: "... sung by X and Y" or "... by X and Y"
+      const byMatch = remaining.match(/\b(?:sung\s+by|performed\s+by|by|from)\s+(.+)$/i);
+      if (byMatch) {
+        artistTerms.push(...splitMultiTerms(byMatch[1]));
+        remaining = remaining.slice(0, byMatch.index).trim();
+      }
+
+      // 3. Clean filler words ("songs", "tracks", "music") and split remaining clauses
+      const cleaned = remaining
+        .replace(/\b(?:songs?|tracks?|music|sung|with|find|show|all|the|of)\b/gi, ' ')
+        .trim();
+      if (cleaned) {
+        const parts = splitMultiTerms(cleaned);
+        parts.forEach((p) => {
+          if (/^\d{4}(?:\s*-\s*\d{4})?$/.test(p) && !yearSpec) {
+            yearSpec = p;
+          } else if (knownGenreTokens.has(p)) {
+            genreTerms.push(p);
+          } else {
+            keywordTerms.push(p);
+          }
+        });
+      }
+    }
+
+    const hasAnyFilter =
+      artistTerms.length > 0 || genreTerms.length > 0 || keywordTerms.length > 0 || Boolean(yearSpec);
+    if (!hasAnyFilter) return [];
+
+    // Parse year or year range (e.g. "2020" or "2010-2020")
+    let yearMin = null;
+    let yearMax = null;
+    if (yearSpec) {
+      const rangeM = yearSpec.match(/^(\d{4})\s*-\s*(\d{4})$/);
+      const singleM = yearSpec.match(/^(\d{4})/);
+      if (rangeM) {
+        yearMin = Math.min(Number(rangeM[1]), Number(rangeM[2]));
+        yearMax = Math.max(Number(rangeM[1]), Number(rangeM[2]));
+      } else if (singleM) {
+        yearMin = Number(singleM[1]);
+        yearMax = Number(singleM[1]);
+      }
+    }
+
+    const dedupArtists = [...new Set(artistTerms)];
+    const dedupGenres = [...new Set(genreTerms)];
+    const dedupKeywords = [...new Set(keywordTerms)];
+
+    return tracks.filter((t) => {
+      if (inPlaylistSet.has(t.file_path)) return false;
+      const title = (t.tags?.title || t.file_name || '').toLowerCase();
+      const artist = (t.tags?.artist || '').toLowerCase();
+      const album = (t.tags?.album || '').toLowerCase();
+      const genre = (t.tags?.genre || '').toLowerCase();
+      const folder = (t.folder || '').toLowerCase();
+      const combined = `${title} ${artist} ${album} ${genre} ${folder}`;
+
+      if (dedupArtists.length > 0) {
+        const matchedArtist = dedupArtists.some((a) => artist.includes(a) || title.includes(a));
+        if (!matchedArtist) return false;
+      }
+
+      if (dedupGenres.length > 0) {
+        const matchedGenre = dedupGenres.some((g) => genre.includes(g) || folder.includes(g));
+        if (!matchedGenre) return false;
+      }
+
+      if (yearMin !== null) {
+        const yMatch = String(t.tags?.year || '').match(/\d{4}/);
+        const yVal = yMatch ? Number(yMatch[0]) : null;
+        if (yVal === null || yVal < yearMin || yVal > yearMax) return false;
+      }
+
+      if (dedupKeywords.length > 0) {
+        // Match ANY keyword if multiple terms look like OR alternatives, otherwise check all
+        const matchedKw = dedupKeywords.some((kw) => combined.includes(kw));
+        if (!matchedKw) return false;
+      }
+
+      return true;
+    });
+  }, [
+    activeCategory,
+    selectedGroup,
+    showPlaylistFinder,
+    playlists,
+    tracks,
+    finderQuery,
+    finderArtists,
+    finderGenres,
+    finderYear,
+    knownGenreTokens,
+  ]);
 
   const toggleTrackInPlaylist = (plId, filePath) => {
     const next = playlists.map((pl) => {
@@ -1131,6 +1308,17 @@ export default function MusicPlayerView({
                     <button type="button" className="btn-secondary text-xs" style={{ padding: '0.38rem 0.65rem' }} onClick={() => handlePlayAll(true)} disabled={visibleTracks.length === 0}>
                       <Shuffle size={12} /> Shuffle
                     </button>
+                    {activeCategory === 'playlist' && (
+                      <button
+                        type="button"
+                        className={showPlaylistFinder ? 'btn-primary text-xs' : 'btn-secondary text-xs'}
+                        style={{ padding: '0.38rem 0.7rem' }}
+                        onClick={() => setShowPlaylistFinder((prev) => !prev)}
+                        title="Smart search your library by song name, artist, genre, or combinations to add songs to this playlist"
+                      >
+                        <Plus size={12} /> {showPlaylistFinder ? 'Hide Song Finder' : 'Find & Add Songs'}
+                      </button>
+                    )}
                     {activeCategory === 'artist' && onSearchArtistOnline && selectedGroup !== 'Unknown Artist' && (
                       <button
                         type="button"
@@ -1144,6 +1332,161 @@ export default function MusicPlayerView({
                     )}
                   </div>
                 </div>
+
+                {activeCategory === 'playlist' && showPlaylistFinder && (
+                  <div className="mp-playlist-finder">
+                    <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
+                      <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
+                        <Sparkles size={13} /> Smart Playlist Song Finder
+                      </span>
+                      <span className="text-xxs text-muted">
+                        Combine genres, artists, titles &amp; years — e.g. &quot;pop and rock by Sogand and Googoosh&quot;
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2 mb-2">
+                      <div className="mp-search-box flex-1">
+                        <Search size={13} className="text-muted" />
+                        <input
+                          type="text"
+                          value={finderQuery}
+                          onChange={(e) => setFinderQuery(e.target.value)}
+                          placeholder='Smart search: e.g. "pop and rock by Sogand and Googoosh" or song title...'
+                        />
+                        {finderQuery && (
+                          <button type="button" className="mp-icon-btn" onClick={() => setFinderQuery('')}>
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
+                      {(finderQuery || finderArtists || finderGenres || finderYear) && (
+                        <button
+                          type="button"
+                          className="btn-xs"
+                          onClick={() => {
+                            setFinderQuery('');
+                            setFinderArtists('');
+                            setFinderGenres('');
+                            setFinderYear('');
+                            setFinderSelected([]);
+                          }}
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="mp-finder-filters">
+                      <input
+                        type="text"
+                        className="detail-input text-xs"
+                        placeholder="Artists (comma-separated, e.g. Sogand, Googoosh)"
+                        value={finderArtists}
+                        onChange={(e) => setFinderArtists(e.target.value)}
+                      />
+                      <input
+                        type="text"
+                        className="detail-input text-xs"
+                        placeholder="Genres (comma-separated, e.g. Pop, Rock)"
+                        value={finderGenres}
+                        onChange={(e) => setFinderGenres(e.target.value)}
+                      />
+                      <input
+                        type="text"
+                        className="detail-input text-xs"
+                        placeholder="Year (e.g. 2020 or 2010-2020)"
+                        value={finderYear}
+                        onChange={(e) => setFinderYear(e.target.value)}
+                      />
+                    </div>
+
+                    {(finderQuery || finderArtists || finderGenres || finderYear) && (
+                      <div className="mt-2.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
+                          <span className="text-xs text-secondary">
+                            Found <strong className="text-primary">{playlistFinderMatches.length}</strong> matching song{playlistFinderMatches.length === 1 ? '' : 's'} not yet in this playlist
+                          </span>
+                          {playlistFinderMatches.length > 0 && (
+                            <div className="flex items-center gap-2 flex-wrap">
+                              {finderSelected.length > 0 && (
+                                <button
+                                  type="button"
+                                  className="btn-primary text-xs"
+                                  style={{ padding: '0.28rem 0.65rem' }}
+                                  onClick={() => addTracksToPlaylist(selectedGroup, finderSelected)}
+                                >
+                                  <Plus size={12} /> Add Selected ({finderSelected.length})
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn-secondary text-xs"
+                                style={{ padding: '0.28rem 0.65rem' }}
+                                onClick={() =>
+                                  addTracksToPlaylist(
+                                    selectedGroup,
+                                    playlistFinderMatches.map((t) => t.file_path)
+                                  )
+                                }
+                              >
+                                <Plus size={12} /> Add All ({playlistFinderMatches.length})
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {playlistFinderMatches.length === 0 ? (
+                          <div className="text-xs text-muted p-2 text-center">
+                            No matching songs found in your scanned library.
+                          </div>
+                        ) : (
+                          <div className="mp-finder-results">
+                            {playlistFinderMatches.slice(0, 100).map((tr) => {
+                              const checked = finderSelected.includes(tr.file_path);
+                              return (
+                                <div key={tr.file_path} className="mp-finder-row">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setFinderSelected((prev) =>
+                                        prev.includes(tr.file_path)
+                                          ? prev.filter((p) => p !== tr.file_path)
+                                          : [...prev, tr.file_path]
+                                      )
+                                    }
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-xs font-semibold text-primary truncate">
+                                      {tr.tags?.title || tr.file_name}
+                                    </div>
+                                    <div className="text-xxs text-muted truncate">
+                                      {tr.tags?.artist || 'Unknown Artist'}
+                                      {tr.tags?.genre ? ` · ${tr.tags.genre}` : ''}
+                                      {tr.tags?.year ? ` · ${tr.tags.year}` : ''}
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="btn-xs flex-shrink-0"
+                                    onClick={() => addTracksToPlaylist(selectedGroup, [tr.file_path])}
+                                  >
+                                    <Plus size={11} /> Add
+                                  </button>
+                                </div>
+                              );
+                            })}
+                            {playlistFinderMatches.length > 100 && (
+                              <div className="text-xxs text-muted text-center p-1.5">
+                                Showing first 100 of {playlistFinderMatches.length} matches — click &quot;Add All&quot; to add all {playlistFinderMatches.length}.
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {activeCategory === 'artist' && selectedArtistAlbums.length > 0 && (
                   <div className="mp-artist-albums-shelf">
