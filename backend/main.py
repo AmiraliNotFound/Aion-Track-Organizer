@@ -2250,6 +2250,24 @@ def _default_library_dir() -> str:
     return music_dir if os.path.isdir(music_dir) else ""
 
 
+def _get_exe_dir() -> str:
+    """Returns the directory containing the running executable (or project root in dev)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+
+@app.get("/api/config/defaults")
+def get_config_defaults():
+    """Returns default directory paths (Organizer defaults to the directory where the exe is run)."""
+    return {
+        "success": True,
+        "default_scan_dir": _get_exe_dir(),
+        "default_output_dir": _default_download_dir(),
+        "default_library_dir": _default_library_dir(),
+    }
+
+
 @app.get("/api/downloader/providers")
 def get_downloader_providers():
     """Return all registered music website scrapers (active + planned)."""
@@ -2479,5 +2497,8 @@ if _FRONTEND_DIST:
                 return FileResponse(requested_file)
         index_html = os.path.join(_FRONTEND_DIST, "index.html")
         if os.path.isfile(index_html):
-            return FileResponse(index_html)
+            return FileResponse(
+                index_html,
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            )
         raise HTTPException(status_code=404, detail="Frontend build not found")

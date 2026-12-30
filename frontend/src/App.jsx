@@ -1451,13 +1451,23 @@ export default function App() {
     }
   };
 
-  // Scan directory on load if path exists in localstorage
+  // Scan directory on load: use saved path, or default to the directory the exe is in
   useEffect(() => {
     const savedPath = localStorage.getItem('scanPath');
     if (savedPath) {
       setScanPath(savedPath);
       performScan(savedPath);
+      return;
     }
+    fetch(`${API_BASE}/config/defaults`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (data?.success && data.default_scan_dir) {
+          setScanPath(data.default_scan_dir);
+          performScan(data.default_scan_dir);
+        }
+      })
+      .catch(() => {});
   }, []);
 
   const showStatus = (text, type = 'info', timeout = 5000) => {
