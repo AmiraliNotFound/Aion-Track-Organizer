@@ -27,6 +27,7 @@ import {
   ChevronDown,
   FolderInput,
   Download,
+  Edit3,
 } from 'lucide-react';
 
 const CATEGORIES = [
@@ -113,6 +114,9 @@ export default function MusicPlayerView({
   const [coverBustMap, setCoverBustMap] = useState({});
   const [selectedPaths, setSelectedPaths] = useState([]);
   const [isBatchPlayerBusy, setIsBatchPlayerBusy] = useState(false);
+  const [editingTrack, setEditingTrack] = useState(null);
+  const [editDraft, setEditDraft] = useState(null);
+  const [isSavingTrackEdit, setIsSavingTrackEdit] = useState(false);
 
   // Smart Playlist Song Finder state
   const [showPlaylistFinder, setShowPlaylistFinder] = useState(false);
@@ -1182,6 +1186,66 @@ export default function MusicPlayerView({
     }
   };
 
+  const openQuickTagEditor = (track) => {
+    if (!track?.file_path) return;
+    const t = track.tags || {};
+    setEditingTrack(track);
+    setEditDraft({
+      title: t.title || '',
+      artist: t.artist || '',
+      album: t.album || '',
+      album_artist: t.album_artist || '',
+      year: t.year || '',
+      genre: t.genre || '',
+      track_number: t.track_number || '',
+      disc_number: t.disc_number || '',
+      bpm: t.bpm || '',
+      key: t.key || '',
+      lyrics: t.lyrics || '',
+      synced_lyrics: t.synced_lyrics || '',
+    });
+  };
+
+  const handleSaveQuickTrackEdit = async () => {
+    if (!editingTrack || !editDraft || isSavingTrackEdit) return;
+    setIsSavingTrackEdit(true);
+    try {
+      const merged = { ...(editingTrack.tags || {}), ...editDraft };
+      const res = await fetch(`${apiBase}/write-tags`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_path: editingTrack.file_path,
+          metadata: merged,
+          cover_url: null,
+          organize: false,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setTracks((prev) =>
+          prev.map((t) =>
+            t.file_path === editingTrack.file_path
+              ? { ...t, tags: { ...t.tags, ...merged } }
+              : t
+          )
+        );
+        if (onTrackUpdated) {
+          onTrackUpdated(editingTrack.file_path, merged);
+        }
+        setEditingTrack(null);
+        setEditDraft(null);
+        showStatus(`Saved tags for "${merged.title || editingTrack.file_name}"`, 'success');
+      } else {
+        showStatus(data.detail || 'Could not save tags right now', 'error');
+      }
+    } catch {
+      showStatus('Network error while saving tags', 'error');
+    } finally {
+      setIsSavingTrackEdit(false);
+    }
+  };
+
   const handleMoveTracks = (pathsToMove) => {
     if (!Array.isArray(pathsToMove) || pathsToMove.length === 0 || isBatchPlayerBusy) return;
     browseForFolder(
@@ -2221,6 +2285,14 @@ export default function MusicPlayerView({
                     <button
                       type="button"
                       className="mp-icon-btn"
+                      onClick={() => openQuickTagEditor(track)}
+                      title={`Edit tags & lyrics for "${track.tags?.title || track.file_name}"`}
+                    >
+                      <Edit3 size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="mp-icon-btn"
                       disabled={Boolean(fixingTrackPath)}
                       onClick={() => handleFixTrackMetadata(track)}
                       title={`Fix metadata, cover art & lyrics for "${track.tags?.title || track.file_name}"`}
@@ -2308,6 +2380,16 @@ export default function MusicPlayerView({
                     {playerRepeat === 'one' && (
                       <span style={{ fontSize: '0.58rem', fontWeight: 700, marginLeft: '2px' }}>1</span>
                     )}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-xs"
+                    style={{ padding: '0.32rem 0.45rem' }}
+                    onClick={() => openQuickTagEditor(nowPlayingTrack)}
+                    title="Edit tags & lyrics directly"
+                    aria-label="Edit tags"
+                  >
+                    <Edit3 size={13} />
                   </button>
                   <button
                     type="button"
@@ -2404,6 +2486,114 @@ export default function MusicPlayerView({
           </>
         )}
       </aside>
+      )}
+      {/* Quick Inline Tag Editor Modal inside Music Player */}
+      {editingTrack && editDraft && (
+        <div
+          className="overlay"
+          style={{ zIndex: 120 }}
+          onClick={() => {
+            if (!isSavingTrackEdit) {
+              setEditingTrack(null);
+              setEditDraft(null);
+            }
+          }}
+        >
+          <div
+            className="glass-panel"
+            style={{ width: 'min(680px, 92vw)', maxHeight: '86vh', overflowY: 'auto', padding: '1.25rem' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="min-w-0">
+                <div className="text-sm font-bold text-primary flex items-center gap-2">
+                  <Edit3 size={15} /> Edit Song Tags
+                </div>
+                <div className="text-xxs text-muted truncate">{editingTrack.file_name}</div>
+              </div>
+              <button
+                type="button"
+                className="btn-xs"
+                disabled={isSavingTrackEdit}
+                onClick={() => {
+                  setEditingTrack(null);
+                  setEditDraft(null);
+                }}
+              >
+                <X size={13} />
+              </button>
+            </div>
+
+            <div className="np-details-grid mb-3">
+              {[
+                ['title', 'Title'],
+                ['artist', 'Artist'],
+                ['album', 'Album'],
+                ['album_artist', 'Album Artist'],
+                ['year', 'Year'],
+                ['genre', 'Genre'],
+                ['track_number', 'Track #'],
+                ['disc_number', 'Disc #'],
+                ['bpm', 'BPM'],
+                ['key', 'Key'],
+              ].map(([field, label]) => (
+                <div key={field} className="meta-field">
+                  <label>{label}</label>
+                  <input
+                    type="text"
+                    className="detail-input text-xs"
+                    value={editDraft[field] || ''}
+                    onChange={(e) => setEditDraft((prev) => ({ ...prev, [field]: e.target.value }))}
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div className="meta-field mb-3">
+              <label>Synced Lyrics (LRC)</label>
+              <textarea
+                className="textarea-lyrics font-mono"
+                style={{ minHeight: '90px' }}
+                placeholder="[00:12.34]Synced lyric line..."
+                value={editDraft.synced_lyrics || ''}
+                onChange={(e) => setEditDraft((prev) => ({ ...prev, synced_lyrics: e.target.value }))}
+              />
+            </div>
+
+            <div className="meta-field mb-3">
+              <label>Plain Lyrics</label>
+              <textarea
+                className="textarea-lyrics"
+                style={{ minHeight: '90px' }}
+                placeholder="Plain lyrics..."
+                value={editDraft.lyrics || ''}
+                onChange={(e) => setEditDraft((prev) => ({ ...prev, lyrics: e.target.value }))}
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                className="btn-secondary text-xs"
+                disabled={isSavingTrackEdit}
+                onClick={() => {
+                  setEditingTrack(null);
+                  setEditDraft(null);
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-primary text-xs"
+                disabled={isSavingTrackEdit}
+                onClick={handleSaveQuickTrackEdit}
+              >
+                <Save size={13} /> {isSavingTrackEdit ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

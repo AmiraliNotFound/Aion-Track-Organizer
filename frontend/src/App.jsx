@@ -190,7 +190,66 @@ export default function App() {
   const [isFixingSheetMeta, setIsFixingSheetMeta] = useState(false);
   const [npRightTab, setNpRightTab] = useState('lyrics'); // 'lyrics' | 'queue' | 'details'
   const [npLyricsFontSize, setNpLyricsFontSize] = useState(1.04);
+  const [isEditingSheetTags, setIsEditingSheetTags] = useState(false);
+  const [sheetEditDraft, setSheetEditDraft] = useState(null);
+  const [isSavingSheetTags, setIsSavingSheetTags] = useState(false);
   const sheetActiveLyricRef = useRef(null);
+
+  useEffect(() => {
+    setIsEditingSheetTags(false);
+    setSheetEditDraft(null);
+  }, [playingFile?.file_path]);
+
+  const openInlineSheetTagEditor = () => {
+    if (!playingFile || playingFile.is_remote_stream) return;
+    const t = playingFile.tags || {};
+    setSheetEditDraft({
+      title: t.title || '',
+      artist: t.artist || '',
+      album: t.album || '',
+      album_artist: t.album_artist || '',
+      year: t.year || '',
+      genre: t.genre || '',
+      track_number: t.track_number || '',
+      disc_number: t.disc_number || '',
+      bpm: t.bpm || '',
+      key: t.key || '',
+      lyrics: t.lyrics || '',
+      synced_lyrics: t.synced_lyrics || '',
+    });
+    setNpRightTab('details');
+    setIsEditingSheetTags(true);
+  };
+
+  const handleSaveSheetTags = async () => {
+    if (!playingFile || !sheetEditDraft || isSavingSheetTags) return;
+    setIsSavingSheetTags(true);
+    try {
+      const merged = { ...(playingFile.tags || {}), ...sheetEditDraft };
+      const res = await fetch(`${API_BASE}/write-tags`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_path: playingFile.file_path,
+          metadata: merged,
+          cover_url: null,
+          organize: false,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        syncPlayingFileMetadata(playingFile.file_path, merged);
+        setIsEditingSheetTags(false);
+        showStatus('Saved updated tags to audio file!', 'success');
+      } else {
+        showStatus(data.detail || 'Could not save tags (file may be locked)', 'error');
+      }
+    } catch {
+      showStatus('Network error while saving tags', 'error');
+    } finally {
+      setIsSavingSheetTags(false);
+    }
+  };
 
   // Sync default audio player volume with the user's current laptop system volume on startup
   useEffect(() => {
@@ -5758,7 +5817,7 @@ export default function App() {
 
                     {!playingFile.is_remote_stream && (
                       <div className="np-quick-actions">
-                        <button type="button" className="btn-xs" onClick={handleEditPlayingInOrganizer} title="Open in Organizer tag editor">
+                        <button type="button" className="btn-xs" onClick={openInlineSheetTagEditor} title="Edit this song's tags right here">
                           <Edit3 size={12} /> Edit Tags
                         </button>
                         <button type="button" className="btn-xs" onClick={handleRevealPlayingFile} title="Show file in Windows Explorer">
@@ -5951,53 +6010,138 @@ export default function App() {
 
                   {npRightTab === 'details' && (
                     <div className="np-details-scroll">
-                      <div className="np-details-grid">
-                        {[
-                          ['Title', playingFile.tags?.title || playingFile.file_name],
-                          ['Artist', playingFile.tags?.artist || '—'],
-                          ['Album', playingFile.tags?.album || '—'],
-                          ['Album Artist', playingFile.tags?.album_artist || '—'],
-                          ['Year', playingFile.tags?.year || '—'],
-                          ['Genre', playingFile.tags?.genre || '—'],
-                          ['Track #', playingFile.tags?.track_number || '—'],
-                          ['Disc #', playingFile.tags?.disc_number || '—'],
-                          ['BPM', playingFile.tags?.bpm || '—'],
-                          ['Key', playingFile.tags?.key || '—'],
-                          ['Format', playingFile.format || '—'],
-                          ['File Size', playingFile.file_size_mb ? `${playingFile.file_size_mb} MB` : '—'],
-                          ['Duration', audioDuration > 0 ? formatTime(audioDuration) : '—'],
-                          ['Lyrics', sheetSynced.length > 0 ? `Synced LRC (${sheetSynced.length} lines)` : sheetPlain ? 'Plain Lyrics' : 'None'],
-                          ['File Name', playingFile.file_name || '—'],
-                          ['Folder', folderPathOnly || '—'],
-                        ].map(([label, val]) => (
-                          <div key={label} className="np-detail-row">
-                            <span className="np-detail-label">{label}</span>
-                            <span className="np-detail-val" title={String(val)}>{val}</span>
+                      {isEditingSheetTags && sheetEditDraft ? (
+                        <div className="flex flex-col gap-3">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="text-xs font-semibold text-primary">Edit Track Metadata Directly</span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                className="btn-xs"
+                                disabled={isSavingSheetTags}
+                                onClick={() => setIsEditingSheetTags(false)}
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-primary text-xs"
+                                style={{ padding: '0.32rem 0.75rem' }}
+                                disabled={isSavingSheetTags}
+                                onClick={handleSaveSheetTags}
+                              >
+                                <Save size={12} /> {isSavingSheetTags ? 'Saving...' : 'Save Changes'}
+                              </button>
+                            </div>
                           </div>
-                        ))}
-                      </div>
-                      {!playingFile.is_remote_stream && (
-                        <div className="flex items-center gap-2 flex-wrap mt-3">
-                          <button type="button" className="btn-primary text-xs" style={{ padding: '0.35rem 0.75rem' }} onClick={handleEditPlayingInOrganizer}>
-                            <Edit3 size={12} /> Open Full Editor in Organizer
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-secondary text-xs"
-                            style={{ padding: '0.35rem 0.75rem' }}
-                            onClick={() => {
-                              navigator.clipboard?.writeText(playingFile.file_path).then(
-                                () => showStatus('File path copied!', 'success', 2000),
-                                () => {}
-                              );
-                            }}
-                          >
-                            <Copy size={12} /> Copy Full Path
-                          </button>
-                          <button type="button" className="btn-secondary text-xs" style={{ padding: '0.35rem 0.75rem' }} onClick={handleRevealPlayingFile}>
-                            <FolderOpen size={12} /> Show in Explorer
-                          </button>
+
+                          <div className="np-details-grid">
+                            {[
+                              ['title', 'Title'],
+                              ['artist', 'Artist'],
+                              ['album', 'Album'],
+                              ['album_artist', 'Album Artist'],
+                              ['year', 'Year'],
+                              ['genre', 'Genre'],
+                              ['track_number', 'Track #'],
+                              ['disc_number', 'Disc #'],
+                              ['bpm', 'BPM'],
+                              ['key', 'Key'],
+                            ].map(([field, label]) => (
+                              <div key={field} className="meta-field">
+                                <label>{label}</label>
+                                <input
+                                  type="text"
+                                  className="detail-input text-xs"
+                                  value={sheetEditDraft[field] || ''}
+                                  onChange={(e) =>
+                                    setSheetEditDraft((prev) => ({ ...prev, [field]: e.target.value }))
+                                  }
+                                />
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="meta-field">
+                            <label>Synced Lyrics (LRC)</label>
+                            <textarea
+                              className="textarea-lyrics font-mono"
+                              style={{ minHeight: '95px' }}
+                              placeholder="[00:12.34]Synced lyric line..."
+                              value={sheetEditDraft.synced_lyrics || ''}
+                              onChange={(e) =>
+                                setSheetEditDraft((prev) => ({ ...prev, synced_lyrics: e.target.value }))
+                              }
+                            />
+                          </div>
+
+                          <div className="meta-field">
+                            <label>Plain Lyrics</label>
+                            <textarea
+                              className="textarea-lyrics"
+                              style={{ minHeight: '95px' }}
+                              placeholder="Plain lyrics..."
+                              value={sheetEditDraft.lyrics || ''}
+                              onChange={(e) =>
+                                setSheetEditDraft((prev) => ({ ...prev, lyrics: e.target.value }))
+                              }
+                            />
+                          </div>
                         </div>
+                      ) : (
+                        <>
+                          <div className="np-details-grid">
+                            {[
+                              ['Title', playingFile.tags?.title || playingFile.file_name],
+                              ['Artist', playingFile.tags?.artist || '—'],
+                              ['Album', playingFile.tags?.album || '—'],
+                              ['Album Artist', playingFile.tags?.album_artist || '—'],
+                              ['Year', playingFile.tags?.year || '—'],
+                              ['Genre', playingFile.tags?.genre || '—'],
+                              ['Track #', playingFile.tags?.track_number || '—'],
+                              ['Disc #', playingFile.tags?.disc_number || '—'],
+                              ['BPM', playingFile.tags?.bpm || '—'],
+                              ['Key', playingFile.tags?.key || '—'],
+                              ['Format', playingFile.format || '—'],
+                              ['File Size', playingFile.file_size_mb ? `${playingFile.file_size_mb} MB` : '—'],
+                              ['Duration', audioDuration > 0 ? formatTime(audioDuration) : '—'],
+                              ['Lyrics', sheetSynced.length > 0 ? `Synced LRC (${sheetSynced.length} lines)` : sheetPlain ? 'Plain Lyrics' : 'None'],
+                              ['File Name', playingFile.file_name || '—'],
+                              ['Folder', folderPathOnly || '—'],
+                            ].map(([label, val]) => (
+                              <div key={label} className="np-detail-row">
+                                <span className="np-detail-label">{label}</span>
+                                <span className="np-detail-val" title={String(val)}>{val}</span>
+                              </div>
+                            ))}
+                          </div>
+                          {!playingFile.is_remote_stream && (
+                            <div className="flex items-center gap-2 flex-wrap mt-3">
+                              <button type="button" className="btn-primary text-xs" style={{ padding: '0.35rem 0.75rem' }} onClick={openInlineSheetTagEditor}>
+                                <Edit3 size={12} /> Edit Tags Here
+                              </button>
+                              <button type="button" className="btn-secondary text-xs" style={{ padding: '0.35rem 0.75rem' }} onClick={handleEditPlayingInOrganizer}>
+                                <Sliders size={12} /> Open in Organizer
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary text-xs"
+                                style={{ padding: '0.35rem 0.75rem' }}
+                                onClick={() => {
+                                  navigator.clipboard?.writeText(playingFile.file_path).then(
+                                    () => showStatus('File path copied!', 'success', 2000),
+                                    () => {}
+                                  );
+                                }}
+                              >
+                                <Copy size={12} /> Copy Full Path
+                              </button>
+                              <button type="button" className="btn-secondary text-xs" style={{ padding: '0.35rem 0.75rem' }} onClick={handleRevealPlayingFile}>
+                                <FolderOpen size={12} /> Show in Explorer
+                              </button>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   )}
