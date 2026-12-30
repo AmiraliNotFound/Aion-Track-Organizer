@@ -26,6 +26,7 @@ import {
   LocateFixed,
   ChevronDown,
   FolderInput,
+  Download,
 } from 'lucide-react';
 
 const CATEGORIES = [
@@ -199,20 +200,69 @@ export default function MusicPlayerView({
     }).catch(() => {});
   }, [favorites, apiBase]);
 
-  // Load playlists from backend on mount
+  // Load playlists from Drive C backend on mount (auto-migrating any localStorage playlists if backend is empty)
   useEffect(() => {
     fetch(`${apiBase}/player/playlists`)
       .then((r) => r.json())
       .then((data) => {
-        if (data.success && Array.isArray(data.playlists) && data.playlists.length > 0) {
-          setPlaylists(data.playlists);
-          try {
-            localStorage.setItem('aion_player_playlists', JSON.stringify(data.playlists));
-          } catch {}
+        if (data.success && Array.isArray(data.playlists)) {
+          if (data.playlists.length > 0) {
+            setPlaylists(data.playlists);
+            try {
+              localStorage.setItem('aion_player_playlists', JSON.stringify(data.playlists));
+            } catch {}
+          } else {
+            try {
+              const local = JSON.parse(localStorage.getItem('aion_player_playlists') || '[]');
+              if (Array.isArray(local) && local.length > 0) {
+                fetch(`${apiBase}/player/playlists`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ playlists: local }),
+                }).catch(() => {});
+              }
+            } catch {}
+          }
         }
       })
       .catch(() => {});
   }, [apiBase]);
+
+  const handleExportPlaylist = (plId, fmt = 'm3u8') => {
+    const pl = playlists.find((p) => p.id === plId);
+    if (!pl) return;
+    if (!pl.tracks || pl.tracks.length === 0) {
+      showStatus('Add at least one song to this playlist before exporting.', 'warning');
+      return;
+    }
+    browseForFolder(
+      sourceDirs[0] || defaultSourceDir || '',
+      `Choose Folder to Save "${pl.name}.${fmt}"`,
+      async (chosenDir) => {
+        if (!chosenDir) return;
+        try {
+          const res = await fetch(`${apiBase}/player/playlists/export`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: pl.name,
+              tracks: pl.tracks,
+              format: fmt,
+              output_dir: chosenDir,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.success) {
+            showStatus(`Exported "${data.file_name}" (${data.track_count} tracks) to ${chosenDir}`, 'success');
+          } else {
+            showStatus(data.detail || `Failed to export .${fmt} playlist`, 'error');
+          }
+        } catch {
+          showStatus(`Network error while exporting .${fmt} playlist`, 'error');
+        }
+      }
+    );
+  };
 
   const persistPlaylists = (nextList) => {
     setPlaylists(nextList);
@@ -1537,15 +1587,37 @@ export default function MusicPlayerView({
                       <Shuffle size={12} /> Shuffle
                     </button>
                     {activeCategory === 'playlist' && (
-                      <button
-                        type="button"
-                        className={showPlaylistFinder ? 'btn-primary text-xs' : 'btn-secondary text-xs'}
-                        style={{ padding: '0.38rem 0.7rem' }}
-                        onClick={() => setShowPlaylistFinder((prev) => !prev)}
-                        title="Smart search your library by song name, artist, genre, or combinations to add songs to this playlist"
-                      >
-                        <Plus size={12} /> {showPlaylistFinder ? 'Hide Song Finder' : 'Find & Add Songs'}
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          className={showPlaylistFinder ? 'btn-primary text-xs' : 'btn-secondary text-xs'}
+                          style={{ padding: '0.38rem 0.7rem' }}
+                          onClick={() => setShowPlaylistFinder((prev) => !prev)}
+                          title="Smart search your library by song name, artist, genre, or combinations to add songs to this playlist"
+                        >
+                          <Plus size={12} /> {showPlaylistFinder ? 'Hide Song Finder' : 'Find & Add Songs'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary text-xs"
+                          style={{ padding: '0.38rem 0.65rem' }}
+                          disabled={visibleTracks.length === 0}
+                          onClick={() => handleExportPlaylist(selectedGroup, 'm3u8')}
+                          title="Export this playlist as a UTF-8 .m3u8 file (best for Persian titles & mobile players)"
+                        >
+                          <Download size={12} /> .m3u8
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary text-xs"
+                          style={{ padding: '0.38rem 0.65rem' }}
+                          disabled={visibleTracks.length === 0}
+                          onClick={() => handleExportPlaylist(selectedGroup, 'm3u')}
+                          title="Export this playlist as a standard .m3u file"
+                        >
+                          <Download size={12} /> .m3u
+                        </button>
+                      </>
                     )}
                     {activeCategory === 'artist' && onSearchArtistOnline && selectedGroup !== 'Unknown Artist' && (
                       <button

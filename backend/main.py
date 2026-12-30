@@ -1188,14 +1188,87 @@ def get_player_playlists():
 
 @app.post("/api/player/playlists")
 def save_player_playlists(req: PlayerPlaylistsRequest):
-    """Persists user playlists to disk."""
+    """Persists user playlists to Drive C (%APPDATA%\\AionTrackOrganizer\\playlists.json)."""
     import json
     try:
+        os.makedirs(os.path.dirname(_PLAYER_PLAYLISTS_FILE), exist_ok=True)
         with open(_PLAYER_PLAYLISTS_FILE, "w", encoding="utf-8") as f:
             json.dump(req.playlists, f, ensure_ascii=False, indent=2)
-        return {"success": True, "count": len(req.playlists)}
+        return {"success": True, "count": len(req.playlists), "path": _PLAYER_PLAYLISTS_FILE}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save playlists: {e}")
+
+
+class PlaylistExportRequest(BaseModel):
+    name: str
+    tracks: list[str]
+    format: Optional[str] = "m3u8"  # "m3u8" or "m3u"
+    output_dir: Optional[str] = None
+
+
+@app.post("/api/player/playlists/export")
+def export_player_playlist(req: PlaylistExportRequest):
+    """Generates a standard Extended .m3u8 (UTF-8) or .m3u playlist file."""
+    fmt = (req.format or "m3u8").strip().lower().lstrip(".")
+    if fmt not in ("m3u8", "m3u"):
+        raise HTTPException(status_code=400, detail="Format must be 'm3u8' or 'm3u'")
+
+    safe_name = re.sub(r'[\\/:*?"<>|]+', "_", (req.name or "Playlist").strip()).strip(" .") or "Playlist"
+    out_dir = (req.output_dir or "").strip()
+    if not out_dir:
+        out_dir = os.path.join(get_user_data_dir(), "Playlists")
+    os.makedirs(out_dir, exist_ok=True)
+
+    out_path = os.path.join(out_dir, f"{safe_name}.{fmt}")
+    lines = ["#EXTM3U", f"#PLAYLIST:{req.name or safe_name}"]
+    written = 0
+
+    for fp in (req.tracks or []):
+        if not fp:
+            continue
+        abs_fp = os.path.abspath(fp)
+        dur = -1
+        display = os.path.splitext(os.path.basename(abs_fp))[0]
+        if os.path.isfile(abs_fp):
+            try:
+                tags = read_tags(abs_fp) or {}
+                if tags.get("duration"):
+                    dur = int(round(float(tags["duration"])))
+                t_art = (tags.get("artist") or "").strip()
+                t_tit = (tags.get("title") or "").strip()
+                if t_art and t_tit:
+                    display = f"{t_art} - {t_tit}"
+                elif t_tit:
+                    display = t_tit
+            except Exception:
+                pass
+
+        # Use relative path if the audio file lives inside the chosen export folder, else absolute path
+        try:
+            rel = os.path.relpath(abs_fp, out_dir)
+            entry_path = rel if not rel.startswith("..") else abs_fp
+        except ValueError:
+            entry_path = abs_fp
+
+        lines.append(f"#EXTINF:{dur},{display}")
+        lines.append(entry_path)
+        written += 1
+
+    content = "\n".join(lines) + "\n"
+    encoding = "utf-8" if fmt == "m3u8" else "utf-8"
+    try:
+        with open(out_path, "w", encoding=encoding, newline="\n") as f:
+            f.write(content)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to write playlist file: {e}")
+
+    return {
+        "success": True,
+        "file_path": out_path,
+        "file_name": os.path.basename(out_path),
+        "format": fmt,
+        "track_count": written,
+    }
 
 
 @app.post("/api/lyrics/search")
