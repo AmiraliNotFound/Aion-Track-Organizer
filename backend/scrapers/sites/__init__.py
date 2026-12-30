@@ -9,6 +9,7 @@ from backend.scrapers.sites.beatmastering import BeatMasteringScraper
 from backend.scrapers.sites.bir_music import BirMusicScraper
 from backend.scrapers.sites.freemusicarchive import FreeMusicArchiveScraper
 from backend.scrapers.sites.gisomusic import GisoMusicScraper
+from backend.scrapers.sites.goodmusics import GoodMusicsScraper
 from backend.scrapers.sites.melonmusic import MelonMusicScraper
 from backend.scrapers.sites.melovaz import MelovazScraper
 from backend.scrapers.sites.musicdagh import MusicDaghScraper
@@ -17,6 +18,7 @@ from backend.scrapers.sites.musics_fa import MusicsFaScraper
 from backend.scrapers.sites.musics_mehr import MusicsMehrScraper
 from backend.scrapers.sites.nex1 import Nex1Scraper
 from backend.scrapers.sites.nicmusic import NicMusicScraper
+from backend.scrapers.sites.pardismusic import PardisMusicScraper
 from backend.scrapers.sites.planned import (
     BandcampScraper,
     JamendoScraper,
@@ -30,6 +32,8 @@ from backend.scrapers.sites.songsara import SongsaraScraper
 from backend.scrapers.sites.soundtracks import SoundtracksScraper
 from backend.scrapers.sites.systemmusic import SystemMusicScraper
 from backend.scrapers.sites.tajmusics import TajMusicsScraper
+from backend.scrapers.sites.teh_dl import TehDlScraper
+from backend.scrapers.sites.ultramusic import UltraMusicScraper
 from backend.scrapers.sites.upmusics import UpMusicsScraper
 from backend.scrapers.sites.vmusic import VMusicScraper
 from backend.scrapers.sites.worldofmusic import WorldOfMusicScraper
@@ -52,7 +56,9 @@ PROVIDERS: Dict[str, BaseMusicScraper] = {
     "musicdel": MusicDelScraper(),
     "bir_music": BirMusicScraper(),
     "pop_music": PopMusicScraper(),
-    # Active Foreign / Rock / Instrumental / Soundtrack scrapers (9)
+    "pardismusic": PardisMusicScraper(),
+    "goodmusics": GoodMusicsScraper(),
+    # Active Foreign / Rock / Instrumental / Soundtrack scrapers (11)
     "worldofmusic": WorldOfMusicScraper(),
     "vmusic": VMusicScraper(),
     "songsara": SongsaraScraper(),
@@ -60,6 +66,8 @@ PROVIDERS: Dict[str, BaseMusicScraper] = {
     "musicdagh": MusicDaghScraper(),
     "soundtracks": SoundtracksScraper(),
     "nicmusic": NicMusicScraper(),
+    "ultramusic": UltraMusicScraper(),
+    "teh_dl": TehDlScraper(),
     "archive_org": InternetArchiveScraper(),
     "freemusicarchive": FreeMusicArchiveScraper(),
     # Restricted / API-key-required sites listed for reference (3)

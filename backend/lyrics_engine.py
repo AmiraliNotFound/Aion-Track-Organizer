@@ -266,6 +266,174 @@ def _score_lyrics_candidate(
     return max(0.0, min(100.0, round(score, 1)))
 
 
+def _query_netease_lyrics(
+    title: str,
+    artist: str,
+    duration: Optional[float] = None,
+    query: str = "",
+) -> List[Dict[str, Any]]:
+    """Queries NetEase Cloud Music for synced LRC lyrics (free, no API key)."""
+    q = (query or f"{artist} {title}".strip()).strip()
+    if not q:
+        return []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+        "Referer": "https://music.163.com/",
+        "Accept": "application/json",
+    }
+    results: List[Dict[str, Any]] = []
+    try:
+        with httpx.Client(timeout=6.5, headers=headers, follow_redirects=True) as client:
+            sr = client.get(
+                "https://music.163.com/api/search/get/web",
+                params={"s": q, "type": 1, "limit": 5, "offset": 0},
+            )
+            if sr.status_code != 200:
+                return []
+            songs = ((sr.json().get("result") or {}).get("songs")) or []
+            for s in songs[:3]:
+                sid = s.get("id")
+                if not sid:
+                    continue
+                s_title = (s.get("name") or "").strip()
+                s_artist = ", ".join(a.get("name", "").strip() for a in (s.get("artists") or []) if a.get("name"))
+                s_album = ((s.get("album") or {}).get("name") or "").strip()
+                dur_ms = s.get("duration") or 0
+                s_dur = round(float(dur_ms) / 1000.0, 1) if dur_ms else None
+
+                lr = client.get(
+                    "https://music.163.com/api/song/lyric",
+                    params={"id": sid, "lv": 1, "kv": 1, "tv": -1},
+                )
+                if lr.status_code != 200:
+                    continue
+                lrc_raw = ((lr.json().get("lrc") or {}).get("lyric") or "").strip()
+                if not lrc_raw or len(lrc_raw) < 20:
+                    continue
+                has_sync = bool(_LRC_TAG_RE.search(lrc_raw))
+                synced = lrc_raw if has_sync else ""
+                plain = lrc_to_plain(lrc_raw) if has_sync else lrc_raw
+                if not plain and not synced:
+                    continue
+                results.append({
+                    "id": f"netease:{sid}",
+                    "source": "NetEase",
+                    "title": s_title or title,
+                    "artist": s_artist or artist,
+                    "album": s_album,
+                    "duration": s_dur,
+                    "synced_lyrics": synced,
+                    "plain_lyrics": plain,
+                    "has_synced": has_sync,
+                    "has_plain": bool(plain),
+                    "instrumental": False,
+                })
+    except Exception:
+        pass
+    return results
+
+
+def _query_lyrist(title: str, artist: str) -> List[Dict[str, Any]]:
+    """Queries Lyrist public API (Genius/Musixmatch plain lyrics, free, no API key)."""
+    if not title:
+        return []
+    path = f"{quote(title)}/{quote(artist)}" if artist else quote(title)
+    try:
+        with httpx.Client(timeout=6.0, headers=_HEADERS, follow_redirects=True) as client:
+            r = client.get(f"https://lyrist.vercel.app/api/{path}")
+            if r.status_code != 200:
+                return []
+            data = r.json()
+            text = (data.get("lyrics") or "").strip()
+            if not text or len(text) < 20:
+                return []
+            return [{
+                "id": f"lyrist:{_norm(artist)}:{_norm(title)}",
+                "source": "Lyrist",
+                "title": (data.get("title") or title).strip(),
+                "artist": (data.get("artist") or artist).strip(),
+                "album": "",
+                "duration": None,
+                "synced_lyrics": "",
+                "plain_lyrics": text,
+                "has_synced": False,
+                "has_plain": True,
+                "instrumental": False,
+            }]
+    except Exception:
+        return []
+
+
+def _query_genius_web_lyrics(title: str, artist: str, query: str = "") -> List[Dict[str, Any]]:
+    """Queries Genius public web search + scrapes lyrics blocks (huge Persian/Rap/Indie/Rock catalog)."""
+    q = (query or f"{artist} {title}".strip()).strip()
+    if not q:
+        return []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+        "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
+    }
+    try:
+        with httpx.Client(timeout=7.0, headers=headers, follow_redirects=True) as client:
+            r = client.get("https://genius.com/api/search/multi", params={"q": q})
+            if r.status_code != 200:
+                return []
+            sections = (r.json().get("response") or {}).get("sections") or []
+            song_hit = None
+            for sec in sections:
+                if sec.get("type") not in ("song", "top_hit"):
+                    continue
+                for h in sec.get("hits") or []:
+                    if h.get("type") == "song" and (h.get("result") or {}).get("url"):
+                        song_hit = h["result"]
+                        break
+                if song_hit:
+                    break
+            if not song_hit:
+                return []
+
+            page_url = song_hit["url"]
+            pr = client.get(page_url)
+            if pr.status_code != 200:
+                return []
+            html = pr.text
+            # Extract [data-lyrics-container="true"] blocks cleanly without heavy deps
+            blocks = re.findall(
+                r'<div[^>]*data-lyrics-container="true"[^>]*>([\s\S]*?)</div>',
+                html,
+                flags=re.IGNORECASE,
+            )
+            if not blocks:
+                return []
+            import html as _html
+            chunks = []
+            for blk in blocks:
+                txt = re.sub(r"<br\s*/?>", "\n", blk, flags=re.IGNORECASE)
+                txt = re.sub(r"<[^>]+>", "", txt)
+                txt = _html.unescape(txt).strip()
+                if txt:
+                    chunks.append(txt)
+            full_lyrics = "\n".join(chunks).strip()
+            if len(full_lyrics) < 25:
+                return []
+
+            return [{
+                "id": f"genius:{song_hit.get('id', _norm(q))}",
+                "source": "Genius",
+                "title": (song_hit.get("title") or title).strip(),
+                "artist": ((song_hit.get("primary_artist") or {}).get("name") or artist).strip(),
+                "album": "",
+                "duration": None,
+                "synced_lyrics": "",
+                "plain_lyrics": full_lyrics,
+                "has_synced": False,
+                "has_plain": True,
+                "instrumental": False,
+            }]
+    except Exception:
+        return []
+
+
 def search_lyrics_candidates(
     title: str = "",
     artist: str = "",
@@ -276,16 +444,20 @@ def search_lyrics_candidates(
     limit: int = 8,
 ) -> List[Dict[str, Any]]:
     """
-    Searches multiple lyrics sources in parallel, ranks by synced availability
-    and exact audio duration match, and returns up to `limit` candidates.
+    Searches multiple lyrics sources in parallel (LRCLIB, NetEase LRC, Genius,
+    Lyrist, Lyrics.ovh), ranks by synced availability and exact audio duration
+    match, and returns up to `limit` candidates.
     """
     if (not duration or duration <= 0) and file_path and os.path.isfile(file_path):
         duration = get_audio_duration(file_path)
 
     all_cands: List[Dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         futures = [
             pool.submit(_query_lrclib, title, artist, album, duration, query),
+            pool.submit(_query_netease_lyrics, title, artist, duration, query),
+            pool.submit(_query_genius_web_lyrics, title, artist, query),
+            pool.submit(_query_lyrist, title, artist),
             pool.submit(_query_lyrics_ovh, title, artist),
         ]
         for fut in as_completed(futures):

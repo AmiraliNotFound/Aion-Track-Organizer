@@ -66,10 +66,31 @@ OFFICIAL_SOURCES = [
         "requires_key": False,
     },
     {
+        "id": "genius_public",
+        "name": "Genius",
+        "url": "https://genius.com",
+        "kind": "Global, Rap, Indie & Persian Track Catalog + HD Cover",
+        "requires_key": False,
+    },
+    {
+        "id": "netease",
+        "name": "NetEase Cloud Music",
+        "url": "https://music.163.com",
+        "kind": "Global, Rock, Indie & Soundtrack Catalog + Synced LRC",
+        "requires_key": False,
+    },
+    {
+        "id": "audius",
+        "name": "Audius",
+        "url": "https://audius.co",
+        "kind": "Open Indie, Electronic & Remix Catalog",
+        "requires_key": False,
+    },
+    {
         "id": "lrclib",
         "name": "LRCLIB",
         "url": "https://lrclib.net",
-        "kind": "Synced & Plain Lyrics",
+        "kind": "Synced & Plain Lyrics (+ NetEase LRC, Genius & Lyrist)",
         "requires_key": False,
     },
     {
@@ -627,3 +648,214 @@ def fetch_cover_art_archive_if_needed(metadata: Dict[str, Any]) -> None:
                 metadata["cover_url"] = url
         except Exception:
             pass
+
+
+def search_genius_public(clues: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    Searches Genius's public multi-search endpoint (no API key required).
+    Great for Pop, Rap, Indie, Rock, and Persian tracks with release year & HD cover art.
+    """
+    candidates: List[Dict[str, Any]] = []
+    seen = set()
+    queries = (clues.get("search_queries") or [])[:2]
+    if not queries:
+        return candidates
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+        "Accept": "application/json",
+    }
+    try:
+        with httpx.Client(timeout=6.0, headers=headers, follow_redirects=True) as client:
+            for q in queries:
+                r = client.get("https://genius.com/api/search/multi", params={"q": q})
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+                sections = (data.get("response") or {}).get("sections") or []
+                for sec in sections:
+                    if sec.get("type") not in ("song", "top_hit"):
+                        continue
+                    for hit in (sec.get("hits") or [])[:6]:
+                        if hit.get("type") != "song":
+                            continue
+                        res = hit.get("result") or {}
+                        gid = res.get("id")
+                        if not gid or gid in seen:
+                            continue
+                        seen.add(gid)
+                        title = (res.get("title") or "").strip()
+                        artist = ((res.get("primary_artist") or {}).get("name") or res.get("artist_names") or "").strip()
+                        if not title:
+                            continue
+                        rel_parts = res.get("release_date_components") or {}
+                        year = str(rel_parts.get("year") or "").strip()
+                        if not year:
+                            m = re.search(r"\b(19\d{2}|20\d{2})\b", str(res.get("release_date_for_display") or ""))
+                            if m:
+                                year = m.group(1)
+                        cover = (res.get("song_art_image_url") or res.get("header_image_url") or "").strip()
+                        if "default_cover" in cover:
+                            cover = ""
+                        candidates.append({
+                            "source": "Genius",
+                            "source_url": res.get("url") or "",
+                            "tier": 1,
+                            "title": title,
+                            "artist": artist,
+                            "album": "",
+                            "album_artist": artist,
+                            "year": year,
+                            "genre": "",
+                            "track_number": "",
+                            "disc_number": "1",
+                            "duration": None,
+                            "cover_url": cover,
+                            "bpm": "",
+                            "key": "",
+                            "isrc": "",
+                            "mbid": "",
+                            "release_id": "",
+                        })
+    except Exception:
+        pass
+    return candidates
+
+
+def search_netease(clues: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    Searches NetEase Cloud Music's public catalog (no API key required).
+    Huge global, rock, indie, soundtrack, and pop database with exact durations, albums, years & covers.
+    """
+    candidates: List[Dict[str, Any]] = []
+    seen = set()
+    queries = (clues.get("search_queries") or [])[:2]
+    if not queries:
+        return candidates
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+        "Referer": "https://music.163.com/",
+        "Accept": "application/json",
+    }
+    try:
+        with httpx.Client(timeout=6.0, headers=headers, follow_redirects=True) as client:
+            for q in queries:
+                r = client.get(
+                    "https://music.163.com/api/search/get/web",
+                    params={"s": q, "type": 1, "limit": 8, "offset": 0},
+                )
+                if r.status_code != 200:
+                    continue
+                songs = ((r.json().get("result") or {}).get("songs")) or []
+                for s in songs[:8]:
+                    sid = s.get("id")
+                    if not sid or sid in seen:
+                        continue
+                    seen.add(sid)
+                    title = (s.get("name") or "").strip()
+                    artists = [a.get("name", "").strip() for a in (s.get("artists") or []) if a.get("name")]
+                    artist = ", ".join(artists)
+                    if not title:
+                        continue
+                    alb = s.get("album") or {}
+                    album = (alb.get("name") or "").strip()
+                    dur_ms = s.get("duration") or 0
+                    duration = round(float(dur_ms) / 1000.0, 1) if dur_ms else None
+                    pub_ts = alb.get("publishTime") or 0
+                    year = ""
+                    if pub_ts and pub_ts > 0:
+                        try:
+                            from datetime import datetime, timezone
+                            year = str(datetime.fromtimestamp(pub_ts / 1000.0, tz=timezone.utc).year)
+                        except Exception:
+                            pass
+                    cover = (alb.get("picUrl") or "").strip()
+                    if cover and cover.startswith("http://"):
+                        cover = "https://" + cover[len("http://"):]
+                    candidates.append({
+                        "source": "NetEase",
+                        "source_url": f"https://music.163.com/#/song?id={sid}",
+                        "tier": 1,
+                        "title": title,
+                        "artist": artist,
+                        "album": album,
+                        "album_artist": artists[0] if artists else artist,
+                        "year": year,
+                        "genre": "",
+                        "track_number": "",
+                        "disc_number": "1",
+                        "duration": duration,
+                        "cover_url": cover,
+                        "bpm": "",
+                        "key": "",
+                        "isrc": "",
+                        "mbid": "",
+                        "release_id": "",
+                    })
+    except Exception:
+        pass
+    return candidates
+
+
+def search_audius(clues: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    Searches Audius's open public API (no API key required).
+    Strong coverage for indie, electronic, remixes, and independent releases with exact duration & genre.
+    """
+    candidates: List[Dict[str, Any]] = []
+    seen = set()
+    queries = (clues.get("search_queries") or [])[:1]
+    if not queries:
+        return candidates
+
+    try:
+        with httpx.Client(timeout=5.5, headers=_HEADERS, follow_redirects=True) as client:
+            r = client.get(
+                "https://discoveryprovider.audius.co/v1/tracks/search",
+                params={"query": queries[0], "app_name": "AionTrackOrganizer"},
+            )
+            if r.status_code != 200:
+                return candidates
+            items = (r.json().get("data")) or []
+            for item in items[:6]:
+                tid = item.get("id")
+                if not tid or tid in seen:
+                    continue
+                seen.add(tid)
+                title = (item.get("title") or "").strip()
+                user = item.get("user") or {}
+                artist = (user.get("name") or "").strip()
+                if not title:
+                    continue
+                dur = item.get("duration")
+                duration = round(float(dur), 1) if dur else None
+                rel = str(item.get("release_date") or "")
+                ym = re.match(r"^(19\d{2}|20\d{2})", rel)
+                year = ym.group(1) if ym else ""
+                art = item.get("artwork") or {}
+                cover = (art.get("1000x1000") or art.get("480x480") or art.get("150x150") or "").strip()
+                permalink = item.get("permalink") or ""
+                candidates.append({
+                    "source": "Audius",
+                    "source_url": f"https://audius.co{permalink}" if permalink else "",
+                    "tier": 2,
+                    "title": title,
+                    "artist": artist,
+                    "album": "",
+                    "album_artist": artist,
+                    "year": year,
+                    "genre": (item.get("genre") or "").strip(),
+                    "track_number": "",
+                    "disc_number": "1",
+                    "duration": duration,
+                    "cover_url": cover,
+                    "bpm": "",
+                    "key": "",
+                    "isrc": "",
+                    "mbid": "",
+                    "release_id": "",
+                })
+    except Exception:
+        pass
+    return candidates

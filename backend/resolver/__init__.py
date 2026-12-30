@@ -18,10 +18,13 @@ from backend.resolver.sources import (
     fetch_cover_art_archive_if_needed,
     fetch_official_lyrics,
     search_apple_music,
+    search_audius,
     search_deezer,
     search_discogs_optional,
+    search_genius_public,
     search_jiosaavn,
     search_musicbrainz,
+    search_netease,
     search_persian_catalog_fallback,
     search_theaudiodb,
 )
@@ -64,6 +67,9 @@ def resolve_official_metadata(
         search_musicbrainz,
         search_theaudiodb,
         search_jiosaavn,
+        search_genius_public,
+        search_netease,
+        search_audius,
         search_discogs_optional,
     ]
     with ThreadPoolExecutor(max_workers=len(source_fns)) as pool:

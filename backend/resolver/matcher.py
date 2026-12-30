@@ -238,9 +238,12 @@ def _same_song(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
 
 
 _COVER_PRIORITY = {
-    "Apple Music": 6,
-    "Deezer": 5,
+    "Apple Music": 7,
+    "Deezer": 6,
+    "Genius": 5,
+    "NetEase": 5,
     "TheAudioDB": 4,
+    "Audius": 4,
     "Discogs": 3,
     "JioSaavn": 3,
     "MusicBrainz": 2,
