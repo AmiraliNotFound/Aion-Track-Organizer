@@ -9,12 +9,20 @@ import requests
 import google.generativeai as genai
 from dotenv import load_dotenv
 
-# Try loading .env next to executable (frozen), CWD, backend/.env, then root .env
+# Try loading .env from AION_APP_DIR, next to executable (frozen), CWD, backend/.env, then root .env
 _env_candidates = []
+_aion_app_dir = (os.getenv("AION_APP_DIR") or "").strip()
+if _aion_app_dir:
+    _env_candidates.extend([
+        os.path.join(_aion_app_dir, ".env"),
+        os.path.join(_aion_app_dir, "Aion-Track-Organizer", "backend", ".env"),
+        os.path.join(_aion_app_dir, "Aion-Track-Organizer", ".env"),
+    ])
 if getattr(sys, "frozen", False):
     _env_candidates.append(os.path.join(os.path.dirname(os.path.abspath(sys.executable)), ".env"))
 _env_candidates.extend([
     os.path.abspath(os.path.join(os.getcwd(), ".env")),
+    os.path.abspath(os.path.join(os.getcwd(), "Aion-Track-Organizer", "backend", ".env")),
     os.path.abspath(os.path.join(os.path.dirname(__file__), ".env")),
     os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env")),
 ])

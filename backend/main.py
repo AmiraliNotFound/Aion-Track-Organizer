@@ -1060,10 +1060,24 @@ def _apply_tags_to_file(req: TagWriteRequest) -> dict:
     return result
 
 
-_PLAYER_PLAYLISTS_FILE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "playlists.json",
-)
+def _resolve_playlists_file() -> str:
+    app_dir = (os.getenv("AION_APP_DIR") or "").strip()
+    if app_dir:
+        repo_playlists = os.path.join(app_dir, "Aion-Track-Organizer", "playlists.json")
+        if os.path.isdir(os.path.dirname(repo_playlists)):
+            return repo_playlists
+    if getattr(sys, "frozen", False):
+        local_app_data = os.getenv("LOCALAPPDATA") or os.path.expanduser("~")
+        data_dir = os.path.join(local_app_data, "AionTrackOrganizer")
+        os.makedirs(data_dir, exist_ok=True)
+        return os.path.join(data_dir, "playlists.json")
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "playlists.json",
+    )
+
+
+_PLAYER_PLAYLISTS_FILE = _resolve_playlists_file()
 
 
 @app.post("/api/player/scan")

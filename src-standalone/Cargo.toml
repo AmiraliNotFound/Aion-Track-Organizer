@@ -1,0 +1,11 @@
+[package]
+name = "aion-standalone-stub"
+version = "2.0.0"
+edition = "2021"
+description = "Self-extracting single-file standalone launcher for Aion Track Organizer"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

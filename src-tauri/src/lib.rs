@@ -52,13 +52,19 @@ fn locate_backend_exe() -> Option<PathBuf> {
 }
 
 fn spawn_backend(port: u16) -> Option<Child> {
-    let app_dir = std::env::current_exe()
+    let app_dir = std::env::var("AION_APP_DIR")
         .ok()
-        .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
-        .unwrap_or_else(|| ".".to_string());
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
+                .unwrap_or_else(|| ".".to_string())
+        });
 
     if let Some(backend_exe) = locate_backend_exe() {
         let mut cmd = Command::new(backend_exe);
+        cmd.env("AION_APP_DIR", &app_dir);
         cmd.args([
             "--host",
             "127.0.0.1",

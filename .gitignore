@@ -33,6 +33,7 @@ backend/tests/test_audio/
 build/
 src-tauri/target/
 src-tauri/gen/
+src-standalone/target/
 
 # Personal / User-Specific Profiles, Playlists, Logs & Local Sorter Scripts
 taste_profile.json
