@@ -41,7 +41,8 @@ import {
   ChevronDown,
   KeyRound,
   Eye,
-  EyeOff
+  EyeOff,
+  LocateFixed
 } from 'lucide-react';
 import MusicPlayerView from './MusicPlayerView';
 
@@ -138,6 +139,8 @@ export default function App() {
   const [playerRepeat, setPlayerRepeat] = useState('off'); // 'off' | 'all' | 'one'
   const [showNowPlayingSheet, setShowNowPlayingSheet] = useState(false);
   const [miniCoverError, setMiniCoverError] = useState(false);
+  const [playingCoverTick, setPlayingCoverTick] = useState(0);
+  const [jumpToPlayingSignal, setJumpToPlayingSignal] = useState(0);
   const [detailCoverError, setDetailCoverError] = useState(false);
   const [detailCoverTick, setDetailCoverTick] = useState(0);
   const [isFindingSheetLyrics, setIsFindingSheetLyrics] = useState(false);
@@ -165,7 +168,7 @@ export default function App() {
 
   useEffect(() => {
     setMiniCoverError(false);
-  }, [playingFile?.file_path]);
+  }, [playingFile?.file_path, playingCoverTick]);
 
   useEffect(() => {
     if (!playingFile) {
@@ -186,9 +189,69 @@ export default function App() {
     if (!file) return null;
     if (file.cover_url) return file.cover_url;
     if (!file.is_remote_stream && file.file_path) {
-      return `${API_BASE}/cover?path=${encodeURIComponent(file.file_path)}`;
+      return `${API_BASE}/cover?path=${encodeURIComponent(file.file_path)}${playingCoverTick ? `&v=${playingCoverTick}` : ''}`;
     }
     return null;
+  };
+
+  // Keep playingFile, playerQueue, and Organizer files in sync whenever a song's metadata/cover/lyrics update
+  const syncPlayingFileMetadata = (filePath, updatedTags = {}, newPath = null) => {
+    if (!filePath) return;
+    const mergedPatch = (prevTags = {}) => {
+      const next = { ...prevTags };
+      Object.entries(updatedTags || {}).forEach(([k, v]) => {
+        if (v !== undefined && v !== null) {
+          next[k] = v;
+        }
+      });
+      return next;
+    };
+    const nextFilePath = newPath || filePath;
+    const nextFileName = newPath ? newPath.split(/[/\\]/).pop() : null;
+
+    setPlayingFile((prev) => {
+      if (!prev || prev.file_path !== filePath) return prev;
+      return {
+        ...prev,
+        file_path: nextFilePath,
+        file_name: nextFileName || prev.file_name,
+        tags: mergedPatch(prev.tags),
+      };
+    });
+    setPlayerQueue((prev) =>
+      prev.map((item) =>
+        item.file_path === filePath
+          ? {
+              ...item,
+              file_path: nextFilePath,
+              file_name: nextFileName || item.file_name,
+              tags: mergedPatch(item.tags),
+            }
+          : item
+      )
+    );
+    setFiles((prev) =>
+      prev.map((f) =>
+        f.file_path === filePath
+          ? {
+              ...f,
+              file_path: nextFilePath,
+              file_name: nextFileName || f.file_name,
+              tags: mergedPatch(f.tags),
+            }
+          : f
+      )
+    );
+    setPlayingCoverTick((t) => t + 1);
+    setDetailCoverTick((t) => t + 1);
+  };
+
+  const handleJumpToPlayingSong = (e) => {
+    if (e && e.stopPropagation) e.stopPropagation();
+    if (!playingFile) return;
+    setShowNowPlayingSheet(false);
+    setActiveTab('player');
+    setJumpToPlayingSignal((s) => s + 1);
   };
 
   const handleFindSheetLyrics = async () => {
@@ -1671,6 +1734,13 @@ export default function App() {
       const data = await res.json();
       if (res.ok && data.success) {
         setFiles(data.files);
+        if (playingFile && !playingFile.is_remote_stream) {
+          const fresh = data.files.find((f) => f.file_path === playingFile.file_path);
+          if (fresh) {
+            setPlayingFile((prev) => (prev && prev.file_path === fresh.file_path ? { ...prev, tags: fresh.tags } : prev));
+            setPlayingCoverTick((t) => t + 1);
+          }
+        }
         localStorage.setItem('scanPath', path);
         showStatus(`Scanned ${data.files.length} audio files successfully`, 'success');
         checkForDuplicates(data.files, false);
@@ -3725,6 +3795,8 @@ export default function App() {
               parseLrcText={parseLrcText}
               onSearchArtistOnline={searchArtistOnline}
               onStopPlayback={stopAudioPlayer}
+              onTrackUpdated={syncPlayingFileMetadata}
+              jumpToPlayingSignal={jumpToPlayingSignal}
             />
           )}
 
@@ -5142,6 +5214,15 @@ export default function App() {
                   : (playingFile.tags?.artist || playingFile.format)}
               </span>
             </div>
+            <button
+              type="button"
+              className="player-ctrl-btn"
+              onClick={handleJumpToPlayingSong}
+              title="Jump to currently playing song in Music Player"
+              aria-label="Jump to currently playing song"
+            >
+              <LocateFixed size={15} />
+            </button>
             <span className="player-expand-hint" aria-hidden="true">
               {showNowPlayingSheet ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
             </span>

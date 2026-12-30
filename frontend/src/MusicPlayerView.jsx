@@ -23,6 +23,7 @@ import {
   Sparkles,
   ArrowLeft,
   Globe,
+  LocateFixed,
 } from 'lucide-react';
 
 const CATEGORIES = [
@@ -56,6 +57,8 @@ export default function MusicPlayerView({
   parseLrcText,
   onSearchArtistOnline,
   onStopPlayback,
+  onTrackUpdated,
+  jumpToPlayingSignal,
 }) {
   // Multi-directory sources
   const [sourceDirs, setSourceDirs] = useState(() => {
@@ -113,8 +116,11 @@ export default function MusicPlayerView({
   const [finderGenres, setFinderGenres] = useState('');
   const [finderYear, setFinderYear] = useState('');
   const [finderSelected, setFinderSelected] = useState([]);
+  const [jumpFlashPath, setJumpFlashPath] = useState('');
+  const [pendingScrollToPlaying, setPendingScrollToPlaying] = useState(false);
 
   const activeLyricRef = useRef(null);
+  const playingRowRef = useRef(null);
 
   useEffect(() => {
     setSelectedPaths([]);
@@ -665,7 +671,7 @@ export default function MusicPlayerView({
         const nextLyrics = best.plain_lyrics || nowPlayingTrack.tags?.lyrics || '';
         const nextSynced = best.synced_lyrics || nowPlayingTrack.tags?.synced_lyrics || '';
 
-        // Immediately show in UI
+        // Immediately show in UI & sync to bottom player bar / Now Playing sheet
         setFetchedLyricsMap((prev) => ({
           ...prev,
           [nowPlayingTrack.file_path]: {
@@ -675,6 +681,12 @@ export default function MusicPlayerView({
             saved: false,
           },
         }));
+        if (onTrackUpdated) {
+          onTrackUpdated(nowPlayingTrack.file_path, {
+            lyrics: nextLyrics,
+            synced_lyrics: nextSynced,
+          });
+        }
 
         // Automatically embed permanently into the audio file (with 1 brief retry if stream handle is closing)
         const merged = {
@@ -771,6 +783,12 @@ export default function MusicPlayerView({
               : t
           )
         );
+        if (onTrackUpdated) {
+          onTrackUpdated(nowPlayingTrack.file_path, {
+            lyrics: merged.lyrics,
+            synced_lyrics: merged.synced_lyrics,
+          });
+        }
         setFetchedLyricsMap((prev) => {
           const next = { ...prev };
           delete next[nowPlayingTrack.file_path];
@@ -820,27 +838,27 @@ export default function MusicPlayerView({
 
       if (result.ok) {
         const r0 = (result.data.results && result.data.results[0]) || {};
+        const updatedTags = {
+          title: r0.title || track.tags?.title,
+          artist: r0.artist || track.tags?.artist,
+          album: r0.album || track.tags?.album,
+          year: r0.year || track.tags?.year,
+          genre: r0.genre || track.tags?.genre,
+          has_cover: r0.has_cover !== null && r0.has_cover !== undefined ? r0.has_cover : track.tags?.has_cover,
+          lyrics: r0.lyrics || track.tags?.lyrics || '',
+          synced_lyrics: r0.synced_lyrics || track.tags?.synced_lyrics || '',
+        };
         setTracks((prev) =>
           prev.map((t) =>
             t.file_path === track.file_path
-              ? {
-                  ...t,
-                  tags: {
-                    ...t.tags,
-                    title: r0.title || t.tags?.title,
-                    artist: r0.artist || t.tags?.artist,
-                    album: r0.album || t.tags?.album,
-                    year: r0.year || t.tags?.year,
-                    genre: r0.genre || t.tags?.genre,
-                    has_cover: r0.has_cover !== null && r0.has_cover !== undefined ? r0.has_cover : t.tags?.has_cover,
-                    lyrics: r0.lyrics || t.tags?.lyrics || '',
-                    synced_lyrics: r0.synced_lyrics || t.tags?.synced_lyrics || '',
-                  },
-                }
+              ? { ...t, tags: { ...t.tags, ...updatedTags } }
               : t
           )
         );
         setCoverBustMap((prev) => ({ ...prev, [track.file_path]: Date.now() }));
+        if (onTrackUpdated) {
+          onTrackUpdated(track.file_path, updatedTags);
+        }
         const srcText = r0.sources_used?.length ? ` (${r0.sources_used.join(', ')})` : '';
         showStatus(`Fixed & embedded metadata for "${r0.title || label}"${srcText}!`, 'success');
       } else {
@@ -966,6 +984,18 @@ export default function MusicPlayerView({
               )
             );
             setCoverBustMap((prev) => ({ ...prev, [fp]: Date.now() }));
+            if (onTrackUpdated) {
+              onTrackUpdated(fp, {
+                title: r0.title || undefined,
+                artist: r0.artist || undefined,
+                album: r0.album || undefined,
+                year: r0.year || undefined,
+                genre: r0.genre || undefined,
+                has_cover: r0.has_cover ?? undefined,
+                lyrics: r0.lyrics || undefined,
+                synced_lyrics: r0.synced_lyrics || undefined,
+              });
+            }
           } else {
             skippedCount++;
           }
@@ -1026,6 +1056,36 @@ export default function MusicPlayerView({
       setIsBatchPlayerBusy(false);
     }
   };
+
+  const triggerJumpToPlaying = () => {
+    if (!playingFile?.file_path) return;
+    const isVisibleNow = visibleTracks.some((t) => t.file_path === playingFile.file_path);
+    if (!isVisibleNow) {
+      setActiveCategory('all');
+      setSelectedGroup('');
+      setSearchQuery('');
+    }
+    setPendingScrollToPlaying(true);
+  };
+
+  useEffect(() => {
+    if (jumpToPlayingSignal > 0 && playingFile?.file_path) {
+      triggerJumpToPlaying();
+    }
+  }, [jumpToPlayingSignal]);
+
+  useEffect(() => {
+    if (!pendingScrollToPlaying || !playingFile?.file_path) return;
+    const timer = setTimeout(() => {
+      if (playingRowRef.current) {
+        playingRowRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setJumpFlashPath(playingFile.file_path);
+        setTimeout(() => setJumpFlashPath(''), 1400);
+      }
+      setPendingScrollToPlaying(false);
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [pendingScrollToPlaying, visibleTracks, playingFile?.file_path]);
 
   const handlePlayAll = (shuffleStart = false) => {
     if (visibleTracks.length === 0) return;
@@ -1557,6 +1617,17 @@ export default function MusicPlayerView({
                   <span>Select All</span>
                 </label>
               )}
+              {playingFile && !playingFile.is_remote_stream && (
+                <button
+                  type="button"
+                  className="btn-secondary text-xs"
+                  style={{ padding: '0.38rem 0.65rem' }}
+                  onClick={triggerJumpToPlaying}
+                  title="Scroll to the currently playing song"
+                >
+                  <LocateFixed size={12} /> Playing
+                </button>
+              )}
               {!(GROUPED_CATEGORIES.includes(activeCategory) && selectedGroup) && (
                 <>
                   <button type="button" className="btn-primary text-xs" style={{ padding: '0.38rem 0.7rem' }} onClick={() => handlePlayAll(false)} disabled={visibleTracks.length === 0}>
@@ -1633,7 +1704,8 @@ export default function MusicPlayerView({
               return (
                 <div
                   key={track.file_path}
-                  className={`mp-track-row ${isCurrent ? 'active' : ''} ${isSelected ? 'selected' : ''}`}
+                  ref={isCurrent ? playingRowRef : null}
+                  className={`mp-track-row ${isCurrent ? 'active' : ''} ${isSelected ? 'selected' : ''} ${jumpFlashPath === track.file_path ? 'jump-flash' : ''}`}
                   onClick={() => {
                     if (isCurrent) onTogglePlayPause();
                     else onPlayTrack(track, visibleTracks);
