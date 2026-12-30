@@ -24,6 +24,7 @@ import {
   ArrowLeft,
   Globe,
   LocateFixed,
+  ChevronDown,
 } from 'lucide-react';
 
 const CATEGORIES = [
@@ -112,15 +113,30 @@ export default function MusicPlayerView({
   // Smart Playlist Song Finder state
   const [showPlaylistFinder, setShowPlaylistFinder] = useState(false);
   const [finderQuery, setFinderQuery] = useState('');
-  const [finderArtists, setFinderArtists] = useState('');
-  const [finderGenres, setFinderGenres] = useState('');
-  const [finderYear, setFinderYear] = useState('');
+  const [finderArtists, setFinderArtists] = useState([]);
+  const [finderGenres, setFinderGenres] = useState([]);
+  const [finderYears, setFinderYears] = useState([]);
+  const [openFinderDropdown, setOpenFinderDropdown] = useState(''); // '' | 'artist' | 'genre' | 'year'
+  const [dropdownFilterText, setDropdownFilterText] = useState('');
   const [finderSelected, setFinderSelected] = useState([]);
   const [jumpFlashPath, setJumpFlashPath] = useState('');
   const [pendingScrollToPlaying, setPendingScrollToPlaying] = useState(false);
 
   const activeLyricRef = useRef(null);
   const playingRowRef = useRef(null);
+  const finderDropdownAreaRef = useRef(null);
+
+  useEffect(() => {
+    if (!openFinderDropdown) return;
+    const onDocClick = (e) => {
+      if (finderDropdownAreaRef.current && !finderDropdownAreaRef.current.contains(e.target)) {
+        setOpenFinderDropdown('');
+        setDropdownFilterText('');
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, [openFinderDropdown]);
 
   useEffect(() => {
     setSelectedPaths([]);
@@ -326,16 +342,57 @@ export default function MusicPlayerView({
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
 
+  // Build sorted dropdown options (with song counts) from the user's library
+  const finderDropdownOptions = useMemo(() => {
+    const artistMap = new Map();
+    const genreMap = new Map();
+    const yearMap = new Map();
+
+    tracks.forEach((t) => {
+      const artist = (t.tags?.artist || '').trim();
+      if (artist && artist.toLowerCase() !== 'unknown artist') {
+        artistMap.set(artist, (artistMap.get(artist) || 0) + 1);
+      }
+      const genre = (t.tags?.genre || '').trim();
+      if (genre && genre.toLowerCase() !== 'unknown genre') {
+        genreMap.set(genre, (genreMap.get(genre) || 0) + 1);
+      }
+      const ym = String(t.tags?.year || '').match(/\d{4}/);
+      if (ym) {
+        yearMap.set(ym[0], (yearMap.get(ym[0]) || 0) + 1);
+      }
+    });
+
+    const artists = Array.from(artistMap.entries())
+      .map(([value, count]) => ({ value, count }))
+      .sort((a, b) => a.value.localeCompare(b.value, undefined, { sensitivity: 'base' }));
+
+    const genres = Array.from(genreMap.entries())
+      .map(([value, count]) => ({ value, count }))
+      .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+
+    const years = Array.from(yearMap.entries())
+      .map(([value, count]) => ({ value, count }))
+      .sort((a, b) => Number(b.value) - Number(a.value));
+
+    return { artists, genres, years };
+  }, [tracks]);
+
+  const toggleFinderValue = (setter, val) => {
+    setter((prev) => (prev.includes(val) ? prev.filter((x) => x !== val) : [...prev, val]));
+  };
+
   // Smart Playlist Song Finder matching engine
   const playlistFinderMatches = useMemo(() => {
     if (activeCategory !== 'playlist' || !selectedGroup || !showPlaylistFinder) return [];
     const pl = playlists.find((p) => p.id === selectedGroup);
     const inPlaylistSet = new Set(pl?.tracks || []);
 
-    const artistTerms = splitMultiTerms(finderArtists);
-    const genreTerms = splitMultiTerms(finderGenres);
+    const artistTerms = finderArtists.map((a) => a.toLowerCase());
+    const genreTerms = finderGenres.map((g) => g.toLowerCase());
+    const selectedYearList = finderYears.map((y) => String(y).trim());
     const keywordTerms = [];
-    let yearSpec = (finderYear || '').trim();
+    let yearSpec = '';
 
     const rawQ = (finderQuery || '').trim();
     if (rawQ) {
@@ -377,10 +434,14 @@ export default function MusicPlayerView({
     }
 
     const hasAnyFilter =
-      artistTerms.length > 0 || genreTerms.length > 0 || keywordTerms.length > 0 || Boolean(yearSpec);
+      artistTerms.length > 0 ||
+      genreTerms.length > 0 ||
+      keywordTerms.length > 0 ||
+      selectedYearList.length > 0 ||
+      Boolean(yearSpec);
     if (!hasAnyFilter) return [];
 
-    // Parse year or year range (e.g. "2020" or "2010-2020")
+    // Parse year or year range from smart query (e.g. "2020" or "2010-2020")
     let yearMin = null;
     let yearMax = null;
     if (yearSpec) {
@@ -418,14 +479,16 @@ export default function MusicPlayerView({
         if (!matchedGenre) return false;
       }
 
-      if (yearMin !== null) {
+      if (selectedYearList.length > 0 || yearMin !== null) {
         const yMatch = String(t.tags?.year || '').match(/\d{4}/);
-        const yVal = yMatch ? Number(yMatch[0]) : null;
-        if (yVal === null || yVal < yearMin || yVal > yearMax) return false;
+        const yStr = yMatch ? yMatch[0] : '';
+        const yVal = yStr ? Number(yStr) : null;
+        const okSelected = selectedYearList.length > 0 && selectedYearList.includes(yStr);
+        const okRange = yearMin !== null && yVal !== null && yVal >= yearMin && yVal <= yearMax;
+        if (!okSelected && !okRange) return false;
       }
 
       if (dedupKeywords.length > 0) {
-        // Match ANY keyword if multiple terms look like OR alternatives, otherwise check all
         const matchedKw = dedupKeywords.some((kw) => combined.includes(kw));
         if (!matchedKw) return false;
       }
@@ -441,7 +504,7 @@ export default function MusicPlayerView({
     finderQuery,
     finderArtists,
     finderGenres,
-    finderYear,
+    finderYears,
     knownGenreTokens,
   ]);
 
@@ -1454,16 +1517,17 @@ export default function MusicPlayerView({
                           </button>
                         )}
                       </div>
-                      {(finderQuery || finderArtists || finderGenres || finderYear) && (
+                      {(finderQuery || finderArtists.length > 0 || finderGenres.length > 0 || finderYears.length > 0) && (
                         <button
                           type="button"
                           className="btn-xs"
                           onClick={() => {
                             setFinderQuery('');
-                            setFinderArtists('');
-                            setFinderGenres('');
-                            setFinderYear('');
+                            setFinderArtists([]);
+                            setFinderGenres([]);
+                            setFinderYears([]);
                             setFinderSelected([]);
+                            setOpenFinderDropdown('');
                           }}
                         >
                           Reset
@@ -1471,31 +1535,137 @@ export default function MusicPlayerView({
                       )}
                     </div>
 
-                    <div className="mp-finder-filters">
-                      <input
-                        type="text"
-                        className="detail-input text-xs"
-                        placeholder="Artists (comma-separated, e.g. Sogand, Googoosh)"
-                        value={finderArtists}
-                        onChange={(e) => setFinderArtists(e.target.value)}
-                      />
-                      <input
-                        type="text"
-                        className="detail-input text-xs"
-                        placeholder="Genres (comma-separated, e.g. Pop, Rock)"
-                        value={finderGenres}
-                        onChange={(e) => setFinderGenres(e.target.value)}
-                      />
-                      <input
-                        type="text"
-                        className="detail-input text-xs"
-                        placeholder="Year (e.g. 2020 or 2010-2020)"
-                        value={finderYear}
-                        onChange={(e) => setFinderYear(e.target.value)}
-                      />
+                    <div className="mp-finder-filters" ref={finderDropdownAreaRef}>
+                      {[
+                        {
+                          id: 'artist',
+                          label: 'Artists',
+                          placeholder: 'Search artists...',
+                          selected: finderArtists,
+                          setter: setFinderArtists,
+                          options: finderDropdownOptions.artists,
+                        },
+                        {
+                          id: 'genre',
+                          label: 'Genres',
+                          placeholder: 'Search genres...',
+                          selected: finderGenres,
+                          setter: setFinderGenres,
+                          options: finderDropdownOptions.genres,
+                        },
+                        {
+                          id: 'year',
+                          label: 'Years',
+                          placeholder: 'Search years...',
+                          selected: finderYears,
+                          setter: setFinderYears,
+                          options: finderDropdownOptions.years,
+                        },
+                      ].map((dd) => {
+                        const isOpen = openFinderDropdown === dd.id;
+                        const q = isOpen ? dropdownFilterText.trim().toLowerCase() : '';
+                        const filteredOpts = q
+                          ? dd.options.filter((o) => o.value.toLowerCase().includes(q))
+                          : dd.options;
+                        return (
+                          <div key={dd.id} className="mp-finder-dropdown">
+                            <button
+                              type="button"
+                              className={`mp-finder-dropdown-trigger ${isOpen ? 'open' : ''} ${dd.selected.length > 0 ? 'has-value' : ''}`}
+                              onClick={() => {
+                                setOpenFinderDropdown(isOpen ? '' : dd.id);
+                                setDropdownFilterText('');
+                              }}
+                            >
+                              <span className="truncate">
+                                {dd.selected.length === 0
+                                  ? `${dd.label} (Any)`
+                                  : dd.selected.length <= 2
+                                  ? `${dd.label}: ${dd.selected.join(', ')}`
+                                  : `${dd.label}: ${dd.selected.length} selected`}
+                              </span>
+                              <ChevronDown size={13} className="flex-shrink-0" />
+                            </button>
+
+                            {isOpen && (
+                              <div className="mp-finder-dropdown-menu">
+                                <div className="mp-finder-dropdown-search">
+                                  <Search size={12} className="text-muted flex-shrink-0" />
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    value={dropdownFilterText}
+                                    onChange={(e) => setDropdownFilterText(e.target.value)}
+                                    placeholder={dd.placeholder}
+                                  />
+                                  {dd.selected.length > 0 && (
+                                    <button
+                                      type="button"
+                                      className="btn-xs"
+                                      style={{ padding: '0.1rem 0.35rem', fontSize: '0.68rem' }}
+                                      onClick={() => dd.setter([])}
+                                    >
+                                      Clear
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="mp-finder-dropdown-list">
+                                  {filteredOpts.length === 0 ? (
+                                    <div className="text-xxs text-muted p-2 text-center">No matches</div>
+                                  ) : (
+                                    filteredOpts.slice(0, 150).map((opt) => {
+                                      const checked = dd.selected.includes(opt.value);
+                                      return (
+                                        <label key={opt.value} className="mp-finder-dropdown-item">
+                                          <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            onChange={() => toggleFinderValue(dd.setter, opt.value)}
+                                          />
+                                          <span className="truncate flex-1">{opt.value}</span>
+                                          <span className="text-xxs text-muted font-mono">{opt.count}</span>
+                                        </label>
+                                      );
+                                    })
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
 
-                    {(finderQuery || finderArtists || finderGenres || finderYear) && (
+                    {(finderArtists.length > 0 || finderGenres.length > 0 || finderYears.length > 0) && (
+                      <div className="flex items-center gap-1.5 flex-wrap mt-2">
+                        {finderArtists.map((a) => (
+                          <span key={`a-${a}`} className="mp-filter-chip">
+                            Artist: {a}
+                            <button type="button" onClick={() => toggleFinderValue(setFinderArtists, a)} aria-label={`Remove ${a}`}>
+                              <X size={10} />
+                            </button>
+                          </span>
+                        ))}
+                        {finderGenres.map((g) => (
+                          <span key={`g-${g}`} className="mp-filter-chip">
+                            Genre: {g}
+                            <button type="button" onClick={() => toggleFinderValue(setFinderGenres, g)} aria-label={`Remove ${g}`}>
+                              <X size={10} />
+                            </button>
+                          </span>
+                        ))}
+                        {finderYears.map((y) => (
+                          <span key={`y-${y}`} className="mp-filter-chip">
+                            Year: {y}
+                            <button type="button" onClick={() => toggleFinderValue(setFinderYears, y)} aria-label={`Remove ${y}`}>
+                              <X size={10} />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {(finderQuery || finderArtists.length > 0 || finderGenres.length > 0 || finderYears.length > 0) && (
                       <div className="mt-2.5">
                         <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
                           <span className="text-xs text-secondary">
