@@ -1247,44 +1247,54 @@ export default function MusicPlayerView({
                     .filter((x) => x && x !== 'Unknown Album' && x !== 'Unknown Genre')
                     .join(' · ')}
                 </div>
-                <div className="flex items-center gap-1 mt-2 flex-wrap">
+                <div className="flex items-center gap-1.5 mt-2">
                   <button
                     type="button"
                     className={`btn-xs ${playerShuffle ? 'active-mode' : ''}`}
+                    style={{ padding: '0.32rem 0.45rem' }}
                     onClick={onToggleShuffle}
-                    title="Toggle Shuffle"
+                    title={playerShuffle ? 'Shuffle: On' : 'Shuffle: Off'}
+                    aria-label={playerShuffle ? 'Shuffle: On' : 'Shuffle: Off'}
                   >
-                    <Shuffle size={11} /> {playerShuffle ? 'Shuffle On' : 'Shuffle'}
+                    <Shuffle size={13} />
                   </button>
                   <button
                     type="button"
                     className={`btn-xs ${playerRepeat !== 'off' ? 'active-mode' : ''}`}
+                    style={{ padding: '0.32rem 0.45rem', position: 'relative' }}
                     onClick={onCycleRepeat}
-                    title="Cycle Repeat Mode (Off / All / One)"
+                    title={playerRepeat === 'off' ? 'Repeat: Off' : playerRepeat === 'all' ? 'Repeat: All' : 'Repeat: One'}
+                    aria-label={playerRepeat === 'off' ? 'Repeat: Off' : playerRepeat === 'all' ? 'Repeat: All' : 'Repeat: One'}
                   >
-                    <Repeat size={11} /> {playerRepeat === 'off' ? 'Repeat Off' : playerRepeat === 'all' ? 'Repeat All' : 'Repeat 1'}
+                    <Repeat size={13} />
+                    {playerRepeat === 'one' && (
+                      <span style={{ fontSize: '0.58rem', fontWeight: 700, marginLeft: '2px' }}>1</span>
+                    )}
                   </button>
                   <button
                     type="button"
                     className="btn-xs"
+                    style={{ padding: '0.32rem 0.45rem' }}
                     disabled={Boolean(fixingTrackPath)}
                     onClick={() => handleFixTrackMetadata(nowPlayingTrack)}
-                    title="Resolve & embed official metadata, cover art, and synced lyrics into this file"
+                    title={fixingTrackPath === nowPlayingTrack.file_path ? 'Fixing metadata...' : 'Fix metadata, cover art & synced lyrics'}
+                    aria-label="Fix metadata"
                   >
                     {fixingTrackPath === nowPlayingTrack.file_path ? (
-                      <RefreshCw size={11} className="animate-spin" />
+                      <RefreshCw size={13} className="animate-spin" />
                     ) : (
-                      <Sparkles size={11} />
-                    )}{' '}
-                    {fixingTrackPath === nowPlayingTrack.file_path ? 'Fixing...' : 'Fix Metadata'}
+                      <Sparkles size={13} />
+                    )}
                   </button>
                   <button
                     type="button"
                     className="btn-xs mp-delete-btn"
+                    style={{ padding: '0.32rem 0.45rem' }}
                     onClick={() => handleDeleteTrackFromDisk(nowPlayingTrack)}
                     title={`Permanently delete "${nowPlayingTrack.file_name}" from disk`}
+                    aria-label="Delete track"
                   >
-                    <Trash2 size={11} /> Delete
+                    <Trash2 size={13} />
                   </button>
                 </div>
               </div>
