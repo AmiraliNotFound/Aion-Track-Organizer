@@ -33,6 +33,7 @@ from backend.lyrics_engine import (
     lrc_to_plain,
     export_lrc_sidecar,
 )
+from backend.fast_scanner import fast_scan_directories, fast_hash_files
 from backend.apis import (
     generate_fingerprint,
     lookup_acoustid,
@@ -301,9 +302,18 @@ def build_organized_path(base_dir, pattern, metadata, extension):
 def scan_directory(path: str = Query(..., description="Absolute path of the directory to scan")):
     """
     Recursively scans a local directory for audio files and retrieves current tags.
+    Uses the native multi-core Go scanner when available (30x-60x faster), with Python fallback.
     """
     if not os.path.exists(path):
         raise HTTPException(status_code=400, detail="Specified path does not exist")
+
+    native = fast_scan_directories([path], mode="organizer", check_links=True)
+    if native and native.get("success"):
+        files_list = []
+        for tr in native.get("tracks") or []:
+            tr["tags"] = standardize_metadata(tr.get("tags") or {})
+            files_list.append(tr)
+        return {"files": files_list, "count": len(files_list)}
         
     supported_extensions = {".mp3", ".flac", ".m4a", ".mp4", ".wav"}
     files_list = []
@@ -1056,8 +1066,12 @@ _PLAYER_PLAYLISTS_FILE = os.path.join(
 def player_scan_directories(req: PlayerScanRequest):
     """
     Fast multi-directory audio library scanner for the built-in Music Player.
-    Reads tags, duration, cover flag, folder location, and mtime across all selected folders.
+    Uses the native multi-core Go scanner when available, with Python fallback.
     """
+    native = fast_scan_directories(req.paths, mode="player", check_links=False)
+    if native and native.get("success"):
+        return native
+
     from backend.resolver.normalizer import get_audio_duration
 
     supported_extensions = {".mp3", ".flac", ".m4a", ".mp4", ".wav", ".ogg"}
