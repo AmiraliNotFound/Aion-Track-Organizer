@@ -78,8 +78,10 @@ export default function MusicPlayerView({
   const [selectedGroup, setSelectedGroup] = useState('');
   const [albumOriginArtist, setAlbumOriginArtist] = useState('');
   const [artistSortBy, setArtistSortBy] = useState('name');
+  const [artistSortDir, setArtistSortDir] = useState('asc'); // 'asc' | 'desc'
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState('title');
+  const [trackSortDir, setTrackSortDir] = useState('asc'); // 'asc' | 'desc'
 
   // Favorites (set of file_paths)
   const [favorites, setFavorites] = useState(() => {
@@ -667,17 +669,18 @@ export default function MusicPlayerView({
       arr = arr.filter((item) => item.name.toLowerCase().includes(q) || (item.subtitle || '').toLowerCase().includes(q));
     }
 
+    const dir = artistSortDir === 'desc' ? -1 : 1;
     if (artistSortBy === 'songs') {
-      arr.sort((a, b) => b.songCount - a.songCount || a.name.localeCompare(b.name));
+      arr.sort((a, b) => ((a.songCount - b.songCount) * dir) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
     } else if (artistSortBy === 'albums' && activeCategory === 'artist') {
-      arr.sort((a, b) => (b.albumCount || 0) - (a.albumCount || 0) || a.name.localeCompare(b.name));
+      arr.sort((a, b) => (((a.albumCount || 0) - (b.albumCount || 0)) * dir) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
     } else if (activeCategory === 'year') {
-      arr.sort((a, b) => b.name.localeCompare(a.name));
+      arr.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }) * dir);
     } else {
-      arr.sort((a, b) => a.name.localeCompare(b.name));
+      arr.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) * dir);
     }
     return arr;
-  }, [tracks, activeCategory, playlists, searchQuery, isDirectoryFullScreen, artistSortBy]);
+  }, [tracks, activeCategory, playlists, searchQuery, isDirectoryFullScreen, artistSortBy, artistSortDir]);
 
   // Albums for the currently opened Artist Page
   const selectedArtistAlbums = useMemo(() => {
@@ -748,21 +751,26 @@ export default function MusicPlayerView({
     }
 
     const sorted = [...list];
+    const dir = trackSortDir === 'desc' ? -1 : 1;
+    const cmpText = (x, y) => String(x || '').localeCompare(String(y || ''), undefined, { sensitivity: 'base' }) * dir;
+
     if (activeCategory === 'recent' || sortBy === 'recent') {
-      sorted.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+      sorted.sort((a, b) => ((a.mtime || 0) - (b.mtime || 0)) * dir);
     } else if (sortBy === 'artist') {
-      sorted.sort((a, b) => (a.tags?.artist || '').localeCompare(b.tags?.artist || ''));
+      sorted.sort((a, b) => cmpText(a.tags?.artist, b.tags?.artist) || cmpText(a.tags?.title, b.tags?.title));
     } else if (sortBy === 'album') {
-      sorted.sort((a, b) => (a.tags?.album || '').localeCompare(b.tags?.album || ''));
+      sorted.sort((a, b) => cmpText(a.tags?.album, b.tags?.album) || cmpText(a.tags?.title, b.tags?.title));
     } else if (sortBy === 'genre') {
-      sorted.sort((a, b) => (a.tags?.genre || '').localeCompare(b.tags?.genre || ''));
+      sorted.sort((a, b) => cmpText(a.tags?.genre, b.tags?.genre) || cmpText(a.tags?.title, b.tags?.title));
     } else if (sortBy === 'year') {
-      sorted.sort((a, b) => (b.tags?.year || '').localeCompare(a.tags?.year || ''));
-    } else if (activeCategory !== 'playlist') {
-      sorted.sort((a, b) => (a.tags?.title || '').localeCompare(b.tags?.title || ''));
+      sorted.sort((a, b) => String(a.tags?.year || '').localeCompare(String(b.tags?.year || ''), undefined, { numeric: true }) * dir);
+    } else if (sortBy === 'duration') {
+      sorted.sort((a, b) => ((a.duration || 0) - (b.duration || 0)) * dir);
+    } else if (sortBy === 'title' || activeCategory !== 'playlist') {
+      sorted.sort((a, b) => cmpText(a.tags?.title || a.file_name, b.tags?.title || b.file_name));
     }
     return sorted;
-  }, [tracks, activeCategory, selectedGroup, searchQuery, sortBy, favorites, playlists]);
+  }, [tracks, activeCategory, selectedGroup, searchQuery, sortBy, trackSortDir, favorites, playlists]);
 
   // Resolve full track object for currently playing file
   const nowPlayingTrack = useMemo(() => {
@@ -1442,12 +1450,28 @@ export default function MusicPlayerView({
                 className="detail-input text-xs"
                 style={{ width: 'auto', padding: '0.35rem 0.55rem' }}
                 value={artistSortBy}
-                onChange={(e) => setArtistSortBy(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setArtistSortBy(val);
+                  if (val === 'songs' || val === 'albums') setArtistSortDir('desc');
+                  else setArtistSortDir(activeCategory === 'year' ? 'desc' : 'asc');
+                }}
               >
-                <option value="name">{activeCategory === 'year' ? 'Sort: Newest First' : 'Sort: Name (A–Z)'}</option>
-                <option value="songs">Sort: Most Songs</option>
-                {activeCategory === 'artist' && <option value="albums">Sort: Most Albums</option>}
+                <option value="name">{activeCategory === 'year' ? 'Sort: Year' : 'Sort: Name'}</option>
+                <option value="songs">Sort: Song Count</option>
+                {activeCategory === 'artist' && <option value="albums">Sort: Album Count</option>}
               </select>
+              <button
+                type="button"
+                className="btn-xs font-mono"
+                style={{ padding: '0.36rem 0.55rem' }}
+                onClick={() => setArtistSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                title={artistSortDir === 'asc' ? 'Ascending (click for Z–A / High–Low)' : 'Descending (click for A–Z / Low–High)'}
+              >
+                {artistSortBy === 'name' && activeCategory !== 'year'
+                  ? (artistSortDir === 'asc' ? 'A→Z' : 'Z→A')
+                  : (artistSortDir === 'asc' ? '↑ Low–High' : '↓ High–Low')}
+              </button>
               {activeCategory === 'playlist' && (
                 <form className="flex items-center gap-1" onSubmit={handleCreatePlaylist}>
                   <input
@@ -1959,15 +1983,32 @@ export default function MusicPlayerView({
                 className="detail-input text-xs"
                 style={{ width: 'auto', padding: '0.35rem 0.55rem' }}
                 value={sortBy}
-                onChange={(e) => setSortBy(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSortBy(val);
+                  if (val === 'recent' || val === 'year' || val === 'duration') setTrackSortDir('desc');
+                  else setTrackSortDir('asc');
+                }}
               >
                 <option value="title">Sort: Title / Name</option>
                 <option value="artist">Sort: Artist</option>
                 <option value="album">Sort: Album</option>
                 <option value="genre">Sort: Genre</option>
                 <option value="year">Sort: Year</option>
+                <option value="duration">Sort: Duration</option>
                 <option value="recent">Sort: Recently Added</option>
               </select>
+              <button
+                type="button"
+                className="btn-xs font-mono"
+                style={{ padding: '0.36rem 0.55rem' }}
+                onClick={() => setTrackSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                title={trackSortDir === 'asc' ? 'Ascending (click for Z–A / Desc)' : 'Descending (click for A–Z / Asc)'}
+              >
+                {['year', 'duration', 'recent'].includes(sortBy)
+                  ? (trackSortDir === 'asc' ? '↑ Old/Short' : '↓ New/Long')
+                  : (trackSortDir === 'asc' ? 'A→Z' : 'Z→A')}
+              </button>
               {visibleTracks.length > 0 && (
                 <label className="text-xs flex items-center gap-1.5 cursor-pointer text-secondary" title="Select all visible songs">
                   <input

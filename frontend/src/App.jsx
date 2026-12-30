@@ -692,6 +692,31 @@ export default function App() {
   });
   const allFixSelected = fixOptions.metadata && fixOptions.cover && fixOptions.lyrics;
   const anyFixSelected = fixOptions.metadata || fixOptions.cover || fixOptions.lyrics;
+  const isLyricsOnlyFix = !fixOptions.metadata && !fixOptions.cover && fixOptions.lyrics;
+
+  // Organizer list sorting
+  const [orgSortBy, setOrgSortBy] = useState('file_name'); // 'file_name' | 'title' | 'artist' | 'size' | 'lyrics'
+  const [orgSortDir, setOrgSortDir] = useState('asc'); // 'asc' | 'desc'
+
+  const sortedOrganizerFiles = React.useMemo(() => {
+    const arr = [...files];
+    const dir = orgSortDir === 'desc' ? -1 : 1;
+    const cmp = (a, b) => String(a || '').localeCompare(String(b || ''), undefined, { sensitivity: 'base' }) * dir;
+    if (orgSortBy === 'title') {
+      arr.sort((a, b) => cmp(a.tags?.title || a.file_name, b.tags?.title || b.file_name));
+    } else if (orgSortBy === 'artist') {
+      arr.sort((a, b) => cmp(a.tags?.artist || '', b.tags?.artist || '') || cmp(a.file_name, b.file_name));
+    } else if (orgSortBy === 'size') {
+      arr.sort((a, b) => ((Number(a.file_size_mb) || 0) - (Number(b.file_size_mb) || 0)) * dir);
+    } else if (orgSortBy === 'lyrics') {
+      const rank = (f) => (f.tags?.synced_lyrics ? 2 : f.tags?.lyrics ? 1 : 0);
+      arr.sort((a, b) => ((rank(a) - rank(b)) * dir) || cmp(a.file_name, b.file_name));
+    } else {
+      arr.sort((a, b) => cmp(a.file_name, b.file_name));
+    }
+    return arr;
+  }, [files, orgSortBy, orgSortDir]);
+
   const toggleFixOption = (key) => {
     setFixOptions(prev => {
       const next = key === 'all'
@@ -703,6 +728,22 @@ export default function App() {
       try {
         localStorage.setItem('aion_fix_options', JSON.stringify(next));
       } catch {}
+
+      // When ONLY Lyrics is selected, automatically uncheck tracks that already have synced LRC lyrics
+      if (!next.metadata && !next.cover && next.lyrics) {
+        const syncedSet = new Set(
+          files.filter(f => Boolean(f.tags?.synced_lyrics)).map(f => f.file_path)
+        );
+        setSelectedOrganizerFiles(curr => {
+          const filtered = curr.filter(p => !syncedSet.has(p));
+          const removed = curr.length - filtered.length;
+          if (removed > 0) {
+            showStatus(`Unchecked ${removed} track(s) that already have synced LRC lyrics`, 'info', 3500);
+          }
+          return filtered;
+        });
+      }
+
       return next;
     });
   };
@@ -1545,10 +1586,16 @@ export default function App() {
   };
 
   const handleToggleSelectAll = () => {
-    if (selectedOrganizerFiles.length === files.length) {
+    const eligible = isLyricsOnlyFix
+      ? files.filter(f => !f.tags?.synced_lyrics)
+      : files;
+    if (eligible.length > 0 && eligible.every(f => selectedOrganizerFiles.includes(f.file_path))) {
       setSelectedOrganizerFiles([]);
     } else {
-      setSelectedOrganizerFiles(files.map(f => f.file_path));
+      setSelectedOrganizerFiles(eligible.map(f => f.file_path));
+      if (isLyricsOnlyFix && eligible.length < files.length) {
+        showStatus(`Selected ${eligible.length} track(s) without synced LRC lyrics (skipped ${files.length - eligible.length} already synced)`, 'info', 3500);
+      }
     }
   };
 
@@ -3086,7 +3133,30 @@ export default function App() {
                       </button>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <select
+                      className="detail-input text-xs"
+                      style={{ width: 'auto', padding: '0.2rem 0.45rem' }}
+                      value={orgSortBy}
+                      onChange={(e) => setOrgSortBy(e.target.value)}
+                      title="Sort Organizer tracks"
+                    >
+                      <option value="file_name">Sort: File Name</option>
+                      <option value="title">Sort: Title</option>
+                      <option value="artist">Sort: Artist</option>
+                      <option value="size">Sort: Size</option>
+                      <option value="lyrics">Sort: Lyrics</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="btn-xs font-mono"
+                      onClick={() => setOrgSortDir(d => (d === 'asc' ? 'desc' : 'asc'))}
+                      title={orgSortDir === 'asc' ? 'Ascending (click for Z–A)' : 'Descending (click for A–Z)'}
+                    >
+                      {orgSortBy === 'size'
+                        ? (orgSortDir === 'asc' ? '↑ Small' : '↓ Large')
+                        : (orgSortDir === 'asc' ? 'A→Z' : 'Z→A')}
+                    </button>
                     {files.some(f => f.has_links) && (
                       <button
                         className="btn-xs"
@@ -3130,7 +3200,7 @@ export default function App() {
                   <span>Action</span>
                 </div>
                 
-                {files.map((file) => {
+                {sortedOrganizerFiles.map((file) => {
                   const isUnsaved = hasUnsavedEdits(file);
                   const modInfo = modifiedFiles[file.file_path];
                   const isThisPlaying = playingFile?.file_path === file.file_path;
