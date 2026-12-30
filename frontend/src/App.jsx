@@ -56,6 +56,42 @@ const API_BASE = import.meta.env.DEV ? 'http://localhost:8000/api' : '/api';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('organizer');
+  const [hasVisitedPlayer, setHasVisitedPlayer] = useState(false);
+  const rightPanelRef = useRef(null);
+  const leftListScrollRef = useRef(null);
+  const tabScrollTopsRef = useRef({});
+
+  const switchTab = (nextTab) => {
+    if (nextTab === activeTab) return;
+    if (rightPanelRef.current) {
+      tabScrollTopsRef.current[activeTab] = rightPanelRef.current.scrollTop;
+    }
+    if (leftListScrollRef.current && (activeTab === 'organizer' || activeTab === 'transcoder' || activeTab === 'settings')) {
+      tabScrollTopsRef.current._leftList = leftListScrollRef.current.scrollTop;
+    }
+    if (nextTab === 'player') {
+      setHasVisitedPlayer(true);
+    }
+    setActiveTab(nextTab);
+  };
+
+  useEffect(() => {
+    if (activeTab === 'player') {
+      setHasVisitedPlayer(true);
+    }
+    requestAnimationFrame(() => {
+      if (rightPanelRef.current && tabScrollTopsRef.current[activeTab] !== undefined) {
+        rightPanelRef.current.scrollTop = tabScrollTopsRef.current[activeTab];
+      }
+      if (
+        leftListScrollRef.current &&
+        (activeTab === 'organizer' || activeTab === 'transcoder' || activeTab === 'settings') &&
+        tabScrollTopsRef.current._leftList !== undefined
+      ) {
+        leftListScrollRef.current.scrollTop = tabScrollTopsRef.current._leftList;
+      }
+    });
+  }, [activeTab]);
   const [appTheme, setAppTheme] = useState(() => {
     try {
       return localStorage.getItem('aion_theme') || 'midnight-blue';
@@ -2788,31 +2824,31 @@ export default function App() {
         <nav className="nav-tabs">
           <button 
             className={`nav-tab ${activeTab === 'organizer' ? 'active' : ''}`}
-            onClick={() => setActiveTab('organizer')}
+            onClick={() => switchTab('organizer')}
           >
             <Music size={16} /> Organizer
           </button>
           <button 
             className={`nav-tab ${activeTab === 'player' ? 'active' : ''}`}
-            onClick={() => setActiveTab('player')}
+            onClick={() => switchTab('player')}
           >
             <Headphones size={16} /> Player
           </button>
           <button 
             className={`nav-tab ${activeTab === 'downloader' ? 'active' : ''}`}
-            onClick={() => setActiveTab('downloader')}
+            onClick={() => switchTab('downloader')}
           >
             <Download size={16} /> Downloader
           </button>
           <button 
             className={`nav-tab ${activeTab === 'transcoder' ? 'active' : ''}`}
-            onClick={() => setActiveTab('transcoder')}
+            onClick={() => switchTab('transcoder')}
           >
             <FileAudio size={16} /> Transcoder
           </button>
           <button 
             className={`nav-tab ${activeTab === 'settings' ? 'active' : ''}`}
-            onClick={() => setActiveTab('settings')}
+            onClick={() => switchTab('settings')}
           >
             <Settings size={16} /> Settings
           </button>
@@ -2849,9 +2885,11 @@ export default function App() {
       {/* WORKSPACE AREA */}
       <main className="main-workspace">
         
-        {/* LEFT PANEL - LIBRARY SCANNER & LIST (Hidden on Downloader full-page view) */}
-        {activeTab !== 'downloader' && activeTab !== 'player' && (
-        <section className="left-panel">
+        {/* LEFT PANEL - LIBRARY SCANNER & LIST (Kept mounted so scroll & state are preserved across tab switches) */}
+        <section
+          className="left-panel"
+          style={{ display: activeTab === 'downloader' || activeTab === 'player' ? 'none' : undefined }}
+        >
           
           {/* Scanner Path Input */}
           <div className="glass-panel scanner-bar">
@@ -3025,7 +3063,7 @@ export default function App() {
           )}
 
           {/* Scanned Tracks List */}
-          <div className="glass-panel file-list-container">
+          <div className="glass-panel file-list-container" ref={leftListScrollRef}>
             {files.length === 0 ? (
               <div className="text-center p-4 text-muted">
                 <Music size={48} className="mb-4 text-muted mx-auto" />
@@ -3235,13 +3273,15 @@ export default function App() {
             )}
           </div>
         </section>
-        )}
 
         {/* RIGHT PANEL - DETAIL EDITOR OR TAB CONTENT */}
-        <section className={`right-panel glass-panel ${activeTab === 'downloader' || activeTab === 'player' ? 'full-page' : ''}`}>
+        <section
+          ref={rightPanelRef}
+          className={`right-panel glass-panel ${activeTab === 'downloader' || activeTab === 'player' ? 'full-page' : ''}`}
+        >
           
-          {activeTab === 'organizer' && (
-            showDiffModal && proposedMeta ? (
+          <div style={{ display: activeTab === 'organizer' ? 'block' : 'none' }}>
+          {showDiffModal && proposedMeta ? (
               /* === INLINE DIFF / VERIFY PANEL — replaces editor when auto-match completes === */
               <div className="diff-inline-panel" key={selectedFile?.file_path || 'diff'}>
                 <div className="details-header" style={{ marginBottom: '0.75rem' }}>
@@ -4168,36 +4208,37 @@ export default function App() {
                 <p>Select a track from the scanner list to preview and edit its metadata.</p>
               </div>
             )
+          }
+          </div>
+
+          {hasVisitedPlayer && (
+            <div style={{ display: activeTab === 'player' ? 'flex' : 'none', flex: 1, minHeight: 0, width: '100%' }}>
+              <MusicPlayerView
+                apiBase={API_BASE}
+                defaultSourceDir={defaultPlayerDir}
+                playingFile={playingFile}
+                isPlaying={isPlaying}
+                audioCurrentTime={audioCurrentTime}
+                onPlayTrack={playFromPlayerQueue}
+                onTogglePlayPause={togglePlayPause}
+                onSeek={commitSeek}
+                playerShuffle={playerShuffle}
+                onToggleShuffle={() => setPlayerShuffle(prev => !prev)}
+                playerRepeat={playerRepeat}
+                onCycleRepeat={() => setPlayerRepeat(prev => (prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off'))}
+                browseForFolder={browseForFolder}
+                showStatus={showStatus}
+                formatTime={formatTime}
+                parseLrcText={parseLrcText}
+                onSearchArtistOnline={searchArtistOnline}
+                onStopPlayback={stopAudioPlayer}
+                onTrackUpdated={syncPlayingFileMetadata}
+                jumpToPlayingSignal={jumpToPlayingSignal}
+              />
+            </div>
           )}
 
-
-          {activeTab === 'player' && (
-            <MusicPlayerView
-              apiBase={API_BASE}
-              defaultSourceDir={defaultPlayerDir}
-              playingFile={playingFile}
-              isPlaying={isPlaying}
-              audioCurrentTime={audioCurrentTime}
-              onPlayTrack={playFromPlayerQueue}
-              onTogglePlayPause={togglePlayPause}
-              onSeek={commitSeek}
-              playerShuffle={playerShuffle}
-              onToggleShuffle={() => setPlayerShuffle(prev => !prev)}
-              playerRepeat={playerRepeat}
-              onCycleRepeat={() => setPlayerRepeat(prev => (prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off'))}
-              browseForFolder={browseForFolder}
-              showStatus={showStatus}
-              formatTime={formatTime}
-              parseLrcText={parseLrcText}
-              onSearchArtistOnline={searchArtistOnline}
-              onStopPlayback={stopAudioPlayer}
-              onTrackUpdated={syncPlayingFileMetadata}
-              jumpToPlayingSignal={jumpToPlayingSignal}
-            />
-          )}
-
-          {activeTab === 'downloader' && (
-            <div className="downloader-panel">
+          <div className="downloader-panel" style={{ display: activeTab === 'downloader' ? undefined : 'none' }}>
               <div className="details-header" style={{ marginBottom: '0.25rem' }}>
                 <span className="flex items-center gap-2">
                   <Download size={18} /> Music Downloader
@@ -4502,11 +4543,9 @@ export default function App() {
                   );
                 })}
               </div>
-            </div>
-          )}
+          </div>
 
-          {activeTab === 'transcoder' && (
-            <div className="transcoder-grid">
+          <div className="transcoder-grid" style={{ display: activeTab === 'transcoder' ? undefined : 'none' }}>
               <div className="details-header">Audio Transcoder</div>
 
               {/* Target Formats */}
@@ -4600,7 +4639,6 @@ export default function App() {
                 <Cpu size={16} /> Convert Selected Files
               </button>
             </div>
-          )}
 
           {activeTab === 'settings' && (
             <div className="gemini-settings">
