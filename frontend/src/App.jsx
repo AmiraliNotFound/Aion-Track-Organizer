@@ -1516,37 +1516,72 @@ export default function App() {
         batchAbortControllerRef.current = controller;
 
         try {
-          const res = await fetch(`${API_BASE}/resolve-and-embed`, {
+          // Step 1: Run the exact same /api/identify engine as Auto-Match (official + pipeline fallback)
+          const idRes = await fetch(`${API_BASE}/identify`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             signal: controller.signal,
             body: JSON.stringify({
-              file_paths: [filePath],
-              resolver_mode: resolverMode,
-              fallback_to_pipeline: false,
-              min_confidence: 50.0,
-              organize: organizeEnabled,
-              organize_pattern: organizePattern || '{artist} - {title}',
-              output_directory: customOutDir || null,
+              file_path: filePath,
               pipeline: pipelineOrder.filter(s => s.enabled).map(s => s.id),
               use_gemini_final: useGeminiFinal,
+              resolver_mode: resolverMode,
+              fallback_to_pipeline: true,
               fix_metadata: fixOptions.metadata,
               fix_cover: fixOptions.cover,
               fix_lyrics: fixOptions.lyrics
             })
           });
-          const data = await res.json().catch(() => ({}));
-          const r0 = (data.results && data.results[0]) || {};
-          if (res.ok && data.embedded > 0) {
+          const idData = await idRes.json().catch(() => ({}));
+          if (!idRes.ok || !idData.success || !idData.metadata) {
+            skippedCount++;
+            if (!firstError) {
+              firstError = idData.detail || idData.error || `No match found (HTTP ${idRes.status})`;
+            }
+            continue;
+          }
+
+          // Step 2: Embed the matched tags / cover / lyrics using the exact same /api/write-tags flow
+          const existingFile = files.find(f => f.file_path === filePath);
+          const origTags = existingFile?.tags || {};
+          const prop = idData.metadata;
+          const mergedMetadata = {
+            ...origTags,
+            ...(fixOptions.metadata ? prop : {}),
+            lyrics: fixOptions.lyrics ? (prop.lyrics || origTags.lyrics || '') : (origTags.lyrics || ''),
+            synced_lyrics: fixOptions.lyrics ? (prop.synced_lyrics || origTags.synced_lyrics || '') : (origTags.synced_lyrics || ''),
+          };
+          const coverUrlToSave = fixOptions.cover ? (prop.cover_url || null) : null;
+          const saveRes = await fetch(`${API_BASE}/write-tags`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              file_path: filePath,
+              metadata: mergedMetadata,
+              cover_url: coverUrlToSave,
+              organize: fixOptions.metadata ? organizeEnabled : false,
+              organize_pattern: organizeEnabled
+                ? (organizePattern || '{artist}/{album} ({year})/{track_number:02d} - {title}')
+                : '{artist} - {title}',
+              output_directory: customOutDir || null,
+            })
+          });
+          const saveData = await saveRes.json().catch(() => ({}));
+          if (saveRes.ok && saveData.success) {
             embeddedCount++;
             succeededPaths.push(filePath);
-            markFileModified(r0.saved_path || filePath, filePath);
+            const finalPath = saveData.saved_path || filePath;
+            markFileModified(finalPath, filePath);
+            syncPlayingFileMetadata(filePath, {
+              ...mergedMetadata,
+              has_cover: coverUrlToSave ? true : origTags.has_cover,
+            }, finalPath);
           } else {
             skippedCount++;
             if (!firstError) {
-              firstError = r0.error || data.detail || `HTTP ${res.status}`;
+              firstError = saveData.detail || saveData.error || `Failed to write tags (HTTP ${saveRes.status})`;
             }
-            console.warn(`Batch resolve-and-embed skipped ${shortName}:`, r0.error || data.detail);
           }
         } catch (err) {
           if (err.name === 'AbortError') break;
@@ -2852,27 +2887,30 @@ export default function App() {
                     
                     <span>{file.file_size_mb} MB</span>
                     
-                    <div className="flex gap-2" style={{ flexWrap: 'wrap' }}>
+                    <div className="flex items-center gap-1.5" style={{ flexWrap: 'nowrap', overflow: 'hidden' }}>
                       {isUnsaved ? (
                         <span className="badge badge-unsaved flex items-center gap-1" title="Track has unsaved changes in the editor">
                           <AlertTriangle size={10} /> Unsaved
                         </span>
                       ) : modInfo ? (
                         <span
-                          className="badge badge-modified flex items-center gap-1"
+                          className="org-mod-check"
                           title={`Modified on ${new Date(modInfo.modifiedAt).toLocaleString()}`}
+                          aria-label="Modified"
                         >
-                          <CheckCircle2 size={10} /> Modified
+                          <CheckCircle2 size={14} />
                         </span>
-                      ) : (
-                        <span className="badge badge-unmodified flex items-center gap-1" title="Not modified in this app yet">
-                          <Circle size={10} /> Unmodified
-                        </span>
-                      )}
+                      ) : null}
+
+                      {file.tags.synced_lyrics ? (
+                        <span className="badge badge-lyrics" title="Synced LRC lyrics embedded">LRC</span>
+                      ) : file.tags.lyrics ? (
+                        <span className="badge badge-lrc-plain" title="Plain (unsynced) lyrics embedded">LRC</span>
+                      ) : null}
 
                       {batchMatches[file.file_path] && (
                         <span className="badge badge-identified flex items-center gap-1" style={{ borderColor: 'var(--accent-cyan)', color: 'var(--accent-cyan)', background: 'rgba(6, 182, 212, 0.1)' }}>
-                          <Sparkles size={10} /> Match Ready
+                          <Sparkles size={10} /> Ready
                         </span>
                       )}
 
@@ -2881,19 +2919,13 @@ export default function App() {
                           className="badge badge-dup-warning flex items-center gap-1"
                           title={`Links/domains detected in: ${(file.link_fields || []).join(', ')}`}
                         >
-                          <Link2 size={10} /> Links Found
+                          <Link2 size={10} /> Links
                         </span>
                       )}
 
                       {!file.tags.title && (
-                        <span className="badge badge-unidentified">Missing Tags</span>
+                        <span className="badge badge-unidentified">Missing</span>
                       )}
-                      
-                      {file.tags.synced_lyrics ? (
-                        <span className="badge badge-lyrics">Synced Lyrics</span>
-                      ) : file.tags.lyrics ? (
-                        <span className="badge badge-no-lyrics">Plain Lyrics</span>
-                      ) : null}
                     </div>
 
                     <div onClick={(e) => e.stopPropagation()} className="flex items-center gap-1">
@@ -2909,11 +2941,12 @@ export default function App() {
                         </button>
                       ) : (
                         <button 
-                          className="btn-secondary text-xs"
-                          style={{ padding: '0.25rem 0.5rem' }}
+                          className="btn-secondary btn-icon-match"
                           onClick={() => autoIdentify(file)}
+                          title="Auto Match"
+                          aria-label="Auto Match"
                         >
-                          Auto Match
+                          <Sparkles size={13} />
                         </button>
                       )}
                       <button

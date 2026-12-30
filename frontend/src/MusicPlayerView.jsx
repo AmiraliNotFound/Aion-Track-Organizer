@@ -1502,18 +1502,18 @@ export default function MusicPlayerView({
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-2 mb-2">
-                      <div className="mp-search-box flex-1">
-                        <Search size={13} className="text-muted" />
+                    <div className="flex items-center gap-2 mb-2.5">
+                      <div className="mp-finder-search-box flex-1">
+                        <Search size={14} className="mp-finder-search-icon" />
                         <input
                           type="text"
                           value={finderQuery}
                           onChange={(e) => setFinderQuery(e.target.value)}
-                          placeholder='Smart search: e.g. "pop and rock by Sogand and Googoosh" or song title...'
+                          placeholder='Search by song, genre, or artist — e.g. "pop and rock by Sogand and Googoosh"'
                         />
                         {finderQuery && (
-                          <button type="button" className="mp-icon-btn" onClick={() => setFinderQuery('')}>
-                            <X size={12} />
+                          <button type="button" className="mp-icon-btn" onClick={() => setFinderQuery('')} title="Clear search">
+                            <X size={13} />
                           </button>
                         )}
                       </div>
@@ -1540,7 +1540,8 @@ export default function MusicPlayerView({
                         {
                           id: 'artist',
                           label: 'Artists',
-                          placeholder: 'Search artists...',
+                          icon: User,
+                          placeholder: 'Filter artists...',
                           selected: finderArtists,
                           setter: setFinderArtists,
                           options: finderDropdownOptions.artists,
@@ -1548,7 +1549,8 @@ export default function MusicPlayerView({
                         {
                           id: 'genre',
                           label: 'Genres',
-                          placeholder: 'Search genres...',
+                          icon: Tag,
+                          placeholder: 'Filter genres...',
                           selected: finderGenres,
                           setter: setFinderGenres,
                           options: finderDropdownOptions.genres,
@@ -1556,13 +1558,15 @@ export default function MusicPlayerView({
                         {
                           id: 'year',
                           label: 'Years',
-                          placeholder: 'Search years...',
+                          icon: Calendar,
+                          placeholder: 'Filter years...',
                           selected: finderYears,
                           setter: setFinderYears,
                           options: finderDropdownOptions.years,
                         },
                       ].map((dd) => {
                         const isOpen = openFinderDropdown === dd.id;
+                        const DdIcon = dd.icon;
                         const q = isOpen ? dropdownFilterText.trim().toLowerCase() : '';
                         const filteredOpts = q
                           ? dd.options.filter((o) => o.value.toLowerCase().includes(q))
@@ -1577,14 +1581,17 @@ export default function MusicPlayerView({
                                 setDropdownFilterText('');
                               }}
                             >
-                              <span className="truncate">
-                                {dd.selected.length === 0
-                                  ? `${dd.label} (Any)`
-                                  : dd.selected.length <= 2
-                                  ? `${dd.label}: ${dd.selected.join(', ')}`
-                                  : `${dd.label}: ${dd.selected.length} selected`}
+                              <span className="flex items-center gap-1.5 min-w-0 truncate">
+                                <DdIcon size={12} className="flex-shrink-0 opacity-75" />
+                                <span className="truncate">
+                                  {dd.selected.length === 0
+                                    ? `${dd.label} (Any)`
+                                    : dd.selected.length <= 2
+                                    ? `${dd.label}: ${dd.selected.join(', ')}`
+                                    : `${dd.label}: ${dd.selected.length} selected`}
+                                </span>
                               </span>
-                              <ChevronDown size={13} className="flex-shrink-0" />
+                              <ChevronDown size={13} className={`flex-shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
                             </button>
 
                             {isOpen && (

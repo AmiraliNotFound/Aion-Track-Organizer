@@ -3035,11 +3035,77 @@ input[type="checkbox"]:disabled {
 
 /* Smart Playlist Song Finder */
 .mp-playlist-finder {
-  padding: 0.85rem;
-  margin-bottom: 0.65rem;
-  border-radius: var(--radius-card);
-  background: var(--color-paper-2);
+  padding: 0.95rem 1rem;
+  margin-bottom: 0.75rem;
+  border-radius: 14px;
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.015));
   border: 1px solid var(--color-accent-border);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.mp-finder-search-box {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.52rem 0.85rem;
+  border-radius: 999px;
+  background: var(--color-input);
+  border: 1.5px solid var(--color-rule-strong);
+  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+}
+
+.mp-finder-search-box:focus-within {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 3px var(--color-accent-soft);
+  background: var(--color-paper-2);
+}
+
+.mp-finder-search-icon {
+  color: var(--color-accent);
+  flex-shrink: 0;
+}
+
+.mp-finder-search-box input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--color-ink);
+  font-size: 0.82rem;
+  outline: none;
+}
+
+.mp-finder-search-box input::placeholder {
+  color: var(--color-muted);
+}
+
+/* Organizer compact icon-only Modified check, plain LRC & Auto-Match icon button */
+.org-mod-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-success);
+  flex-shrink: 0;
+}
+
+.badge-lrc-plain {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--color-ink-2);
+  border: 1px solid var(--color-rule-strong);
+}
+
+.btn-icon-match {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-part);
+}
+
+.rotate-180 {
+  transform: rotate(180deg);
 }
 
 .mp-finder-filters {
