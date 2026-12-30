@@ -1823,13 +1823,15 @@ textarea:focus-visible,
   overflow-y: auto;
   display: flex;
   flex-direction: column;
+  align-items: center;
+  text-align: center;
   gap: 0.55rem;
   padding: 0.5rem 0.25rem;
 }
 
 .np-sheet-lyric-line {
   width: 100%;
-  text-align: left;
+  text-align: center;
   background: transparent;
   border: none;
   padding: 0.38rem 0.65rem;
@@ -1863,6 +1865,7 @@ textarea:focus-visible,
   min-height: 0;
   overflow-y: auto;
   white-space: pre-wrap;
+  text-align: center;
   font-size: 0.96rem;
   line-height: 1.75;
   color: var(--color-ink-2);
@@ -2977,17 +2980,19 @@ input[type="checkbox"]:disabled {
    ========================================================= */
 .textarea-lyrics,
 .synced-lyrics-list,
+.mp-synced-lyrics-scroll,
 .mp-lyrics-scroll,
 .mp-plain-lyrics-scroll,
-.now-sheet-lyrics-scroll,
-.now-sheet-plain-lyrics {
+.np-sheet-lyrics-scroll,
+.np-sheet-plain-scroll {
   text-align: center !important;
+  align-items: center !important;
 }
 
 .synced-line,
 .synced-line-btn,
 .mp-lyric-line,
-.now-sheet-lyric-line {
+.np-sheet-lyric-line {
   justify-content: center !important;
   text-align: center !important;
 }
