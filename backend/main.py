@@ -2657,6 +2657,25 @@ def open_user_data_folder():
         return {"success": False, "error": str(e), "data_dir": data_dir}
 
 
+class RevealFileRequest(BaseModel):
+    file_path: str
+
+
+@app.post("/api/reveal-file")
+def reveal_file_in_explorer(req: RevealFileRequest):
+    """Opens Windows Explorer with the specified audio file highlighted."""
+    abs_path = os.path.abspath((req.file_path or "").strip())
+    if not abs_path or not os.path.exists(abs_path):
+        raise HTTPException(status_code=404, detail="File not found")
+    try:
+        if sys.platform == "win32":
+            import subprocess
+            subprocess.Popen(["explorer", f"/select,{abs_path}"])
+        return {"success": True, "file_path": abs_path}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 def _mask_secret(val: str) -> str:
     s = (val or "").strip()
     if not s:
