@@ -201,7 +201,12 @@ def download_scraped_track(
 
     headers = dict(DEFAULT_HEADERS)
     if referer:
-        headers["Referer"] = referer
+        safe_referer = encode_media_url(referer)
+        try:
+            safe_referer.encode("ascii")
+            headers["Referer"] = safe_referer
+        except UnicodeEncodeError:
+            headers["Referer"] = "https://melonmusic.ir/"
 
     encoded_url = encode_media_url(url)
     with httpx.Client(headers=headers, follow_redirects=True, timeout=60.0, verify=False) as client:

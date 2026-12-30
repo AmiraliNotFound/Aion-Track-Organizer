@@ -2868,23 +2868,88 @@ def search_downloader(req: DownloaderSearchRequest):
 
 @app.post("/api/downloader/download")
 def download_from_scraper(req: DownloaderDownloadRequest):
-    """Download a scraped MP3 directly to disk, validate audio, and clean website tags."""
+    """
+    Download a scraped MP3 directly to disk, validate audio, and clean website tags.
+    If the primary source fails (e.g., ASCII/encoding error, 403/404, dead link),
+    automatically searches other active music websites for the same song and downloads
+    from a working alternative source.
+    """
     target_dir = (req.output_dir or "").strip() or _default_download_dir()
+    clean_tags_flag = True if req.clean_tags is None else bool(req.clean_tags)
+    primary_err = None
+
     try:
-        res = download_scraped_track(
+        return download_scraped_track(
             url=req.url,
             artist=req.artist or "",
             title=req.title,
             output_dir=target_dir,
             cover_url=req.cover_url,
-            clean_tags=True if req.clean_tags is None else bool(req.clean_tags),
+            clean_tags=clean_tags_flag,
             referer=req.referer or "https://melonmusic.ir/",
         )
-        return res
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Download failed: {str(e)}")
+        primary_err = str(e)
+        print(f"[Downloader] Primary source failed ({primary_err}); searching alternative sources...")
+
+    # Automatic fallback: search other active sources for the same song
+    query_parts = [p.strip() for p in (req.artist or "", req.title or "") if p and p.strip()]
+    fallback_query = " ".join(query_parts).strip()
+    if fallback_query:
+        try:
+            import urllib.parse as _up
+            failed_host = (_up.urlsplit(req.url or "").netloc or "").lower()
+            search_data = search_all_active_providers(fallback_query, limit=25, search_mode="all")
+            candidates = search_data.get("results") or []
+
+            # Prefer candidates from a DIFFERENT domain/URL first
+            def _norm_simple(s: str) -> str:
+                return re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", (s or "").lower()).strip()
+
+            want_title = _norm_simple(req.title or "")
+            want_artist = _norm_simple(req.artist or "")
+
+            ranked = []
+            for c in candidates:
+                c_url = (c.get("best_url") or "").strip()
+                if not c_url or c_url == req.url:
+                    continue
+                c_host = (_up.urlsplit(c_url).netloc or "").lower()
+                c_hay = _norm_simple(f"{c.get('artist', '')} {c.get('title', '')} {c.get('raw_title', '')}")
+                score = 0
+                if want_title and want_title in c_hay:
+                    score += 50
+                if want_artist and want_artist in c_hay:
+                    score += 30
+                if c_host and c_host != failed_host:
+                    score += 20
+                if score >= 30:
+                    ranked.append((score, c))
+
+            ranked.sort(key=lambda x: x[0], reverse=True)
+            for _sc, alt in ranked[:4]:
+                try:
+                    alt_res = download_scraped_track(
+                        url=alt["best_url"],
+                        artist=req.artist or alt.get("artist") or "",
+                        title=req.title or alt.get("title") or "",
+                        output_dir=target_dir,
+                        cover_url=req.cover_url or alt.get("cover_url"),
+                        clean_tags=clean_tags_flag,
+                        referer=alt.get("page_url") or "https://melonmusic.ir/",
+                    )
+                    alt_res["fallback_used"] = True
+                    alt_res["fallback_provider"] = alt.get("provider_name") or alt.get("provider") or "alternative source"
+                    return alt_res
+                except Exception as alt_e:
+                    print(f"[Downloader] Fallback source {alt.get('provider')} failed: {alt_e}")
+                    continue
+        except Exception as fb_e:
+            print(f"[Downloader] Fallback search error: {fb_e}")
+
+    raise HTTPException(status_code=502, detail=f"Download failed: {primary_err}")
 
 
 @app.get("/api/downloader/preview")
@@ -2905,7 +2970,12 @@ async def preview_scraped_audio(
     encoded = encode_media_url(url)
     headers = dict(SCRAPER_HEADERS)
     if referer:
-        headers["Referer"] = referer
+        safe_ref = encode_media_url(referer)
+        try:
+            safe_ref.encode("ascii")
+            headers["Referer"] = safe_ref
+        except UnicodeEncodeError:
+            headers["Referer"] = "https://melonmusic.ir/"
     range_header = request.headers.get("range")
     if range_header:
         headers["Range"] = range_header

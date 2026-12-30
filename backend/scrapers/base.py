@@ -28,11 +28,20 @@ DEFAULT_HEADERS = {
 
 
 def encode_media_url(url: str) -> str:
-    """Safely percent-encode spaces/unicode in media URLs without double-encoding."""
+    """Safely percent-encode spaces/unicode in media URLs and Referer headers (guaranteed ASCII-safe)."""
     url = html_lib.unescape((url or "").strip())
+    if not url:
+        return ""
     parts = urllib.parse.urlsplit(url)
+    netloc = parts.netloc
+    try:
+        netloc.encode("ascii")
+    except UnicodeEncodeError:
+        netloc = netloc.encode("idna").decode("ascii")
     path = urllib.parse.quote(urllib.parse.unquote(parts.path), safe="/:@!$&'()*+,;=-._~[]")
-    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+    query = urllib.parse.quote(urllib.parse.unquote(parts.query), safe="=&/:@!$'()*+,;-._~?%")
+    fragment = urllib.parse.quote(urllib.parse.unquote(parts.fragment), safe="")
+    return urllib.parse.urlunsplit((parts.scheme, netloc, path, query, fragment))
 
 
 def strip_html_tags(raw: str) -> str:
