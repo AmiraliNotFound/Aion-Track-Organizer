@@ -20,8 +20,10 @@ from backend.resolver.sources import (
     search_apple_music,
     search_deezer,
     search_discogs_optional,
+    search_jiosaavn,
     search_musicbrainz,
     search_persian_catalog_fallback,
+    search_theaudiodb,
 )
 from backend.tagger import read_tags
 
@@ -60,6 +62,8 @@ def resolve_official_metadata(
         search_apple_music,
         search_deezer,
         search_musicbrainz,
+        search_theaudiodb,
+        search_jiosaavn,
         search_discogs_optional,
     ]
     with ThreadPoolExecutor(max_workers=len(source_fns)) as pool:

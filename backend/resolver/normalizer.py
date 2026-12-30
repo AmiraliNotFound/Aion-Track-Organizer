@@ -14,11 +14,12 @@ from backend.apis import strip_links_and_domains
 
 _PERSIAN_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]")
 
-# Noise tokens commonly embedded in downloaded filenames / messy tags
+# Noise tokens commonly embedded in downloaded filenames / messy tags (English + Persian music sites)
 _FILENAME_NOISE_RE = re.compile(
     r"(?:\[\s*(?:320|256|192|128|flac|mp3|hq|hd|official(?:\s+(?:audio|video|music\s+video|lyric\s+video))?)\s*\])"
     r"|(?:\(\s*(?:320|256|192|128|flac|mp3|hq|hd|official(?:\s+(?:audio|video|music\s+video|lyric\s+video))?)\s*\))"
-    r"|(?:\b(?:320\s*kbps|128\s*kbps|256\s*kbps|192\s*kbps|official\s+audio|official\s+video|official\s+music\s+video|lyric\s+video|audio\s+only)\b)",
+    r"|(?:\b(?:320\s*kbps|128\s*kbps|256\s*kbps|192\s*kbps|official\s+audio|official\s+video|official\s+music\s+video|lyric\s+video|audio\s+only)\b)"
+    r"|(?:[-–—|•·]*\s*(?:نیک\s*موزیک|موزیک\s*فا|موزیکفا|ملون\s*موزیک|آپ\s*موزیکس?|نکس\s*وان(?:\s*موزیک)?|تاج\s*موزیک|سویل\s*موزیک|پاپ\s*موزیک|رز\s*موزیک|موزیک\s*دل|موزیک\s*داغ|گیسو\s*موزیک|موزیک\s*مهر|بیر\s*موزیک|روبیک\s*موزیک|آفتاب\s*موزیک|رادیو\s*جوان|سانگ\s*سرا|دانلود\s*آهنگ(?:\s*جدید)?|با\s*کیفیت\s*عالی|کیفیت\s*۳۲۰|کیفیت\s*۱۲۸)\s*)",
     re.IGNORECASE,
 )
 _LEADING_TRACK_NUM_RE = re.compile(r"^\s*(?:\d{1,2}[\.\)\-_]\s*|\d{1,2}\s+-\s+)")
@@ -183,16 +184,26 @@ def extract_file_clues(
             effective_title = manual
             effective_artist = ""
 
+    # Detect bogus artist tag that is just a prefix/copy of the title (common in scraped MP3s)
+    artist_unreliable = False
+    if effective_artist and effective_title:
+        ea_low = effective_artist.strip().lower()
+        et_low = effective_title.strip().lower()
+        if ea_low == et_low or (len(ea_low) >= 4 and et_low.startswith(ea_low + " ")):
+            artist_unreliable = True
+
     # Build deduplicated search queries from most specific to broadest
     queries: List[str] = []
     if manual:
         queries.append(manual)
-    if effective_artist and effective_title:
+    if effective_artist and effective_title and not artist_unreliable:
         queries.append(f"{effective_artist} {effective_title}")
     if fn_artist and fn_title and f"{fn_artist} {fn_title}".lower() not in {q.lower() for q in queries}:
         queries.append(f"{fn_artist} {fn_title}")
     if effective_title and effective_title.lower() not in {q.lower() for q in queries}:
         queries.append(effective_title)
+    if effective_artist and effective_title and artist_unreliable and f"{effective_artist} {effective_title}".lower() not in {q.lower() for q in queries}:
+        queries.append(f"{effective_artist} {effective_title}")
     if not queries:
         stem = clean_clue_text(os.path.splitext(file_name)[0])
         if stem:
@@ -205,7 +216,8 @@ def extract_file_clues(
         "file_path": file_path,
         "file_name": file_name,
         "folder_name": clean_clue_text(folder_name),
-        "artist": effective_artist,
+        "artist": "" if artist_unreliable else effective_artist,
+        "raw_artist": effective_artist,
         "title": effective_title,
         "album": tag_album,
         "album_artist": tag_album_artist,
@@ -215,7 +227,7 @@ def extract_file_clues(
         "disc_number": str(tags.get("disc_number") or "").strip(),
         "duration": duration,
         "manual_query": manual,
-        "queries": queries[:3],
+        "queries": queries[:4],
         "is_persian": has_persian_script(all_text),
         "variants": variants,
         "existing_tags": tags,

@@ -1257,7 +1257,7 @@ export default function App() {
             file_paths: [filePath],
             resolver_mode: resolverMode,
             fallback_to_pipeline: true,
-            min_confidence: 55.0,
+            min_confidence: 45.0,
             organize: organizeEnabled,
             organize_pattern: organizePattern || '{artist} - {title}',
             output_directory: customOutDir || null,

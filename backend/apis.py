@@ -1041,15 +1041,26 @@ def get_cover_art_url(release_id):
 
 def download_image_bytes(url):
     """
-    Downloads an image file and returns (bytes, mime_type)
+    Downloads an image file with browser headers + SSL fallback and returns (bytes, mime_type).
     """
+    if not url:
+        return None, None
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
     try:
-        resp = requests.get(url, timeout=15)
-        if resp.status_code != 200:
+        try:
+            resp = requests.get(url, headers=headers, timeout=15)
+        except requests.exceptions.SSLError:
+            resp = requests.get(url, headers=headers, timeout=15, verify=False)
+        if resp.status_code != 200 or not resp.content:
             return None, None
         data = resp.content
-        mime = resp.headers.get("Content-Type", "image/jpeg")
-        return data, mime
+        raw_mime = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
+        if not raw_mime.startswith("image/"):
+            raw_mime = "image/jpeg"
+        return data, raw_mime
     except Exception as e:
         print(f"Failed to download image from {url}: {e}")
         return None, None
@@ -1349,7 +1360,7 @@ def get_genius_lyrics(artist, title):
     return None, "Not found on Genius"
 
 def get_theaudiodb_data(artist, album):
-    api_key = os.getenv("THEAUDIODB_API_KEY", "2")
+    api_key = os.getenv("THEAUDIODB_API_KEY", "123")
     if not album:
         return None, "Album name required for TheAudioDB"
         

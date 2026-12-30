@@ -118,7 +118,7 @@ class ResolveAndEmbedRequest(BaseModel):
     file_paths: list[str]
     resolver_mode: Optional[str] = "official"
     fallback_to_pipeline: Optional[bool] = True
-    min_confidence: Optional[float] = 55.0
+    min_confidence: Optional[float] = 45.0
     organize: Optional[bool] = False
     organize_pattern: Optional[str] = "{artist}/{album} ({year})/{track_number:02d} - {title}"
     output_directory: Optional[str] = None

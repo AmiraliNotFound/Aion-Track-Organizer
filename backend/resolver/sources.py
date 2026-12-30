@@ -52,6 +52,20 @@ OFFICIAL_SOURCES = [
         "requires_key": False,
     },
     {
+        "id": "theaudiodb",
+        "name": "TheAudioDB",
+        "url": "https://www.theaudiodb.com",
+        "kind": "Official Track & Album Metadata + Genre/Mood",
+        "requires_key": False,
+    },
+    {
+        "id": "jiosaavn",
+        "name": "JioSaavn",
+        "url": "https://www.jiosaavn.com",
+        "kind": "Global & International Music Catalog",
+        "requires_key": False,
+    },
+    {
         "id": "lrclib",
         "name": "LRCLIB",
         "url": "https://lrclib.net",
@@ -60,9 +74,9 @@ OFFICIAL_SOURCES = [
     },
     {
         "id": "persian_catalog",
-        "name": "Persian Music Catalogs",
+        "name": "Persian & Foreign Music Catalogs",
         "url": "https://melonmusic.ir",
-        "kind": "Persian Track Fallback (MelonMusic, UpMusics, AftabMusic, Nex1)",
+        "kind": "10-Site Fallback (MelonMusic, UpMusics, Musics-Fa, AftabMusic, Nex1, NicMusic, Pop-Music, RozMusic, SongSara, VMusic)",
         "requires_key": False,
     },
 ]
@@ -85,7 +99,7 @@ def search_apple_music(clues: Dict[str, Any]) -> List[Dict[str, Any]]:
     seen_ids = set()
 
     with httpx.Client(timeout=_TIMEOUT, headers=_HEADERS, follow_redirects=True) as client:
-        for query in queries[:2]:
+        for query in queries[:3]:
             try:
                 r = client.get(
                     "https://itunes.apple.com/search",
@@ -285,6 +299,13 @@ def search_musicbrainz(clues: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "https://musicbrainz.org/ws/2/recording",
                 params={"query": mb_query, "fmt": "json", "limit": 6},
             )
+            if r.status_code in (429, 503):
+                import time
+                time.sleep(1.1)
+                r = client.get(
+                    "https://musicbrainz.org/ws/2/recording",
+                    params={"query": mb_query, "fmt": "json", "limit": 6},
+                )
             if r.status_code != 200:
                 return []
             data = r.json()
@@ -350,6 +371,121 @@ def search_musicbrainz(clues: Dict[str, Any]) -> List[Dict[str, Any]]:
     return candidates
 
 
+def search_theaudiodb(clues: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Queries TheAudioDB free public API (key=123) for official track & album details."""
+    artist = clues.get("artist") or ""
+    title = clues.get("title") or ""
+    if not artist or not title:
+        return []
+
+    candidates: List[Dict[str, Any]] = []
+    with httpx.Client(timeout=_TIMEOUT, headers=_HEADERS, follow_redirects=True) as client:
+        try:
+            r = client.get(
+                "https://www.theaudiodb.com/api/v1/json/123/searchtrack.php",
+                params={"s": artist, "t": title},
+            )
+            if r.status_code != 200:
+                return []
+            data = r.json()
+            for tr in (data.get("track") or [])[:4]:
+                dur_ms = tr.get("intDuration")
+                duration = round(int(dur_ms) / 1000.0, 2) if (dur_ms and str(dur_ms).isdigit()) else None
+                alb_name = tr.get("strAlbum") or ""
+                year = ""
+                cover = tr.get("strTrackThumb") or ""
+                # Enrich year/cover from album endpoint if available
+                if alb_name and (not year or not cover):
+                    try:
+                        ra = client.get(
+                            "https://www.theaudiodb.com/api/v1/json/123/searchalbum.php",
+                            params={"s": tr.get("strArtist") or artist, "a": alb_name},
+                        )
+                        if ra.status_code == 200:
+                            albs = (ra.json().get("album") or [])
+                            if albs:
+                                year = _year_from_date(albs[0].get("intYearReleased"))
+                                if not cover:
+                                    cover = albs[0].get("strAlbumThumb") or ""
+                    except Exception:
+                        pass
+
+                candidates.append({
+                    "source": "TheAudioDB",
+                    "tier": 1,
+                    "source_url": f"https://www.theaudiodb.com/track/{tr.get('idTrack')}" if tr.get("idTrack") else "https://www.theaudiodb.com",
+                    "title": tr.get("strTrack") or "",
+                    "artist": tr.get("strArtist") or "",
+                    "album": alb_name,
+                    "album_artist": tr.get("strArtist") or "",
+                    "year": year,
+                    "track_number": str(tr.get("intTrackNumber") or ""),
+                    "disc_number": "1",
+                    "genre": tr.get("strGenre") or tr.get("strStyle") or "",
+                    "duration": duration,
+                    "cover_url": cover,
+                })
+        except Exception:
+            return []
+    return candidates
+
+
+def search_jiosaavn(clues: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Queries JioSaavn's public catalog (strong for global, pop, rock, and regional tracks)."""
+    queries = clues.get("queries") or []
+    if not queries:
+        return []
+
+    candidates: List[Dict[str, Any]] = []
+    with httpx.Client(timeout=_TIMEOUT, headers=_HEADERS, follow_redirects=True) as client:
+        for q in queries[:2]:
+            try:
+                r = client.get(
+                    "https://www.jiosaavn.com/api.php",
+                    params={"__call": "search.getResults", "_format": "json", "n": 6, "q": q},
+                )
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+                for item in data.get("results") or []:
+                    more = item.get("more_info") or {}
+                    title = item.get("title") or item.get("song") or ""
+                    if not title:
+                        continue
+                    artist = ""
+                    amap = more.get("artistMap") or {}
+                    prim = amap.get("primary_artists") or []
+                    if prim:
+                        artist = ", ".join(a.get("name", "") for a in prim if a.get("name"))
+                    if not artist:
+                        artist = item.get("subtitle", "").split(" - ")[0].strip()
+
+                    dur_raw = more.get("duration") or item.get("duration")
+                    duration = float(dur_raw) if (dur_raw and str(dur_raw).isdigit()) else None
+
+                    img = (item.get("image") or "").replace("150x150", "500x500").replace("50x50", "500x500")
+                    candidates.append({
+                        "source": "JioSaavn",
+                        "tier": 1,
+                        "source_url": item.get("perma_url") or "https://www.jiosaavn.com",
+                        "title": title,
+                        "artist": artist,
+                        "album": more.get("album") or item.get("album") or "",
+                        "album_artist": artist,
+                        "year": _year_from_date(item.get("year") or more.get("release_date")),
+                        "track_number": "",
+                        "disc_number": "1",
+                        "genre": "",
+                        "duration": duration,
+                        "cover_url": img,
+                    })
+                if candidates:
+                    break
+            except Exception:
+                continue
+    return candidates
+
+
 def search_discogs_optional(clues: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Uses official Discogs API if a token is configured in .env; otherwise skips cleanly."""
     artist = clues.get("artist") or ""
@@ -381,8 +517,8 @@ def search_discogs_optional(clues: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 def search_persian_catalog_fallback(clues: Dict[str, Any]) -> List[Dict[str, Any]]:
     """
-    Fallback for Persian tracks not listed on Apple Music / Deezer / MusicBrainz.
-    Queries fast verified Persian music catalogs in parallel.
+    Fallback for Persian & regional tracks not listed on Apple Music / Deezer / MusicBrainz.
+    Queries 10 fast verified music catalogs in parallel.
     """
     from backend.scrapers import get_provider
 
@@ -391,7 +527,18 @@ def search_persian_catalog_fallback(clues: Dict[str, Any]) -> List[Dict[str, Any
         return []
     query = queries[0]
 
-    provider_ids = ["melonmusic", "upmusics", "aftabmusic", "nex1"]
+    provider_ids = [
+        "melonmusic",
+        "upmusics",
+        "musics_fa",
+        "aftabmusic",
+        "nex1",
+        "nicmusic",
+        "pop_music",
+        "rozmusic",
+        "songsara",
+        "vmusic",
+    ]
     candidates: List[Dict[str, Any]] = []
 
     def _run_one(pid: str) -> List[Dict[str, Any]]:
@@ -403,7 +550,7 @@ def search_persian_catalog_fallback(clues: Dict[str, Any]) -> List[Dict[str, Any
             out = []
             for t in tracks:
                 out.append({
-                    "source": f"Persian Catalog ({prov.name})",
+                    "source": f"Catalog ({prov.name})",
                     "tier": 2,
                     "source_url": t.page_url or "",
                     "title": t.title or "",
@@ -413,7 +560,7 @@ def search_persian_catalog_fallback(clues: Dict[str, Any]) -> List[Dict[str, Any
                     "year": _year_from_date(t.release_date),
                     "track_number": "",
                     "disc_number": "1",
-                    "genre": "Persian Pop",
+                    "genre": "Instrumental" if pid in ("songsara", "vmusic") else "Persian Pop",
                     "duration": None,
                     "cover_url": t.cover_url or "",
                 })
@@ -421,7 +568,7 @@ def search_persian_catalog_fallback(clues: Dict[str, Any]) -> List[Dict[str, Any
         except Exception:
             return []
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         futures = [pool.submit(_run_one, pid) for pid in provider_ids]
         for fut in as_completed(futures):
             try:
