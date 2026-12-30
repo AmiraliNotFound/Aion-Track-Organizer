@@ -86,7 +86,11 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Host to bind (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="Preferred port (default: 8000)")
     parser.add_argument("--no-browser", action="store_true", help="Do not open the browser automatically")
+    parser.add_argument("--app-dir", default="", help="Override application directory for default scan path")
     args = parser.parse_args()
+
+    if args.app_dir:
+        os.environ["AION_APP_DIR"] = os.path.abspath(args.app_dir)
 
     # Single-instance convenience: if Aion is already running on the preferred port,
     # simply open the browser tab and exit without spawning a duplicate server.

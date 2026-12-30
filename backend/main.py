@@ -2261,6 +2261,9 @@ def _default_library_dir() -> str:
 
 def _get_exe_dir() -> str:
     """Returns the directory containing the running executable (or project root in dev)."""
+    override = (os.getenv("AION_APP_DIR") or "").strip()
+    if override and os.path.isdir(override):
+        return os.path.abspath(override)
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))

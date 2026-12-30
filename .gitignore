@@ -31,6 +31,8 @@ backend/.env.*
 backend/bin/
 backend/tests/test_audio/
 build/
+src-tauri/target/
+src-tauri/gen/
 
 # Personal / User-Specific Profiles, Playlists, Logs & Local Sorter Scripts
 taste_profile.json
