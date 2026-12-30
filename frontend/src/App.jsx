@@ -36,7 +36,9 @@ import {
   Globe,
   Power,
   Palette,
-  Headphones
+  Headphones,
+  ChevronUp,
+  ChevronDown
 } from 'lucide-react';
 import MusicPlayerView from './MusicPlayerView';
 
@@ -131,6 +133,92 @@ export default function App() {
   const [playerQueue, setPlayerQueue] = useState([]);
   const [playerShuffle, setPlayerShuffle] = useState(false);
   const [playerRepeat, setPlayerRepeat] = useState('off'); // 'off' | 'all' | 'one'
+  const [showNowPlayingSheet, setShowNowPlayingSheet] = useState(false);
+  const [miniCoverError, setMiniCoverError] = useState(false);
+  const [isFindingSheetLyrics, setIsFindingSheetLyrics] = useState(false);
+  const sheetActiveLyricRef = useRef(null);
+
+  useEffect(() => {
+    setMiniCoverError(false);
+  }, [playingFile?.file_path]);
+
+  useEffect(() => {
+    if (!playingFile) {
+      setShowNowPlayingSheet(false);
+    }
+  }, [playingFile]);
+
+  useEffect(() => {
+    if (!showNowPlayingSheet) return;
+    const onKey = (e) => {
+      if (e.key === 'Escape') setShowNowPlayingSheet(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showNowPlayingSheet]);
+
+  const getPlayingCoverUrl = (file) => {
+    if (!file) return null;
+    if (file.cover_url) return file.cover_url;
+    if (!file.is_remote_stream && file.file_path) {
+      return `${API_BASE}/cover?path=${encodeURIComponent(file.file_path)}`;
+    }
+    return null;
+  };
+
+  const handleFindSheetLyrics = async () => {
+    if (!playingFile || playingFile.is_remote_stream) return;
+    setIsFindingSheetLyrics(true);
+    try {
+      const res = await fetch(`${API_BASE}/lyrics/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_path: playingFile.file_path,
+          title: playingFile.tags?.title || '',
+          artist: playingFile.tags?.artist || '',
+          album: playingFile.tags?.album || '',
+          duration: playingFile.duration || audioDuration || null,
+          limit: 5,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.candidates?.length > 0) {
+        const best = data.candidates[0];
+        const nextLyrics = best.plain_lyrics || playingFile.tags?.lyrics || '';
+        const nextSynced = best.synced_lyrics || playingFile.tags?.synced_lyrics || '';
+        setPlayingFile((prev) =>
+          prev && prev.file_path === playingFile.file_path
+            ? { ...prev, tags: { ...(prev.tags || {}), lyrics: nextLyrics, synced_lyrics: nextSynced } }
+            : prev
+        );
+        // Permanently embed into the audio file
+        const merged = { ...(playingFile.tags || {}), lyrics: nextLyrics, synced_lyrics: nextSynced };
+        const saveRes = await fetch(`${API_BASE}/write-tags`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            file_path: playingFile.file_path,
+            metadata: merged,
+            cover_url: null,
+            organize: false,
+          }),
+        });
+        const saveData = await saveRes.json().catch(() => ({}));
+        if (saveRes.ok && saveData.success) {
+          showStatus(`Found & embedded ${best.has_synced ? 'synced LRC' : 'plain'} lyrics (${best.source})!`, 'success');
+        } else {
+          showStatus(`Loaded lyrics from ${best.source}`, 'info');
+        }
+      } else {
+        showStatus('No lyrics found for this song.', 'warning');
+      }
+    } catch {
+      showStatus('Failed to search lyrics', 'error');
+    } finally {
+      setIsFindingSheetLyrics(false);
+    }
+  };
 
   const formatTime = (sec) => {
     if (!Number.isFinite(sec) || sec <= 0) return '0:00';
@@ -4517,12 +4605,161 @@ export default function App() {
         }}
       />
 
-      {/* Docked Bottom Mini-Player */}
+      {/* Expandable Full-View Now Playing Sheet (slides up from bottom player bar) */}
+      {playingFile && showNowPlayingSheet && (() => {
+        const sheetCover = !miniCoverError ? getPlayingCoverUrl(playingFile) : null;
+        const sheetSynced = parseLrcText(playingFile.tags?.synced_lyrics || '');
+        const sheetPlain = playingFile.tags?.lyrics || '';
+        let sheetActiveIdx = -1;
+        if (sheetSynced.length > 0) {
+          for (let i = 0; i < sheetSynced.length; i++) {
+            if (audioCurrentTime + 0.2 >= sheetSynced[i].seconds) {
+              sheetActiveIdx = i;
+            } else {
+              break;
+            }
+          }
+        }
+        return (
+          <div className="now-playing-sheet-backdrop" onClick={() => setShowNowPlayingSheet(false)}>
+            <div className="now-playing-sheet" onClick={(e) => e.stopPropagation()}>
+              <div className="np-sheet-topbar">
+                <span className="text-xs font-semibold text-muted flex items-center gap-2">
+                  <Music size={14} /> Now Playing
+                </span>
+                <div className="flex items-center gap-2">
+                  {!playingFile.is_remote_stream && (
+                    <button
+                      type="button"
+                      className="btn-xs"
+                      disabled={isFindingSheetLyrics}
+                      onClick={handleFindSheetLyrics}
+                      title="Find & embed synced lyrics for this song"
+                    >
+                      {isFindingSheetLyrics ? <RefreshCw size={12} className="animate-spin" /> : <Sparkles size={12} />}
+                      {isFindingSheetLyrics ? 'Finding...' : 'Find Lyrics'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-xs"
+                    onClick={() => setShowNowPlayingSheet(false)}
+                    title="Minimize Now Playing"
+                  >
+                    <ChevronDown size={14} /> Close
+                  </button>
+                </div>
+              </div>
+
+              <div className="np-sheet-body">
+                {/* Left: Large Cover Art + Song Details */}
+                <div className="np-sheet-left">
+                  <div className="np-sheet-cover">
+                    {sheetCover ? (
+                      <img src={sheetCover} alt="Album Cover" onError={() => setMiniCoverError(true)} />
+                    ) : (
+                      <Music size={64} className="text-muted opacity-60" />
+                    )}
+                  </div>
+                  <div className="np-sheet-meta">
+                    <h2 className="np-sheet-title">{playingFile.tags?.title || playingFile.file_name}</h2>
+                    <div className="np-sheet-artist">{playingFile.tags?.artist || 'Unknown Artist'}</div>
+                    {playingFile.tags?.album && playingFile.tags.album !== 'Unknown Album' && (
+                      <div className="np-sheet-album">{playingFile.tags.album}</div>
+                    )}
+                    <div className="np-sheet-pills">
+                      {playingFile.tags?.year && <span className="np-detail-pill">{playingFile.tags.year}</span>}
+                      {playingFile.tags?.genre && playingFile.tags.genre !== 'Unknown Genre' && (
+                        <span className="np-detail-pill">{playingFile.tags.genre}</span>
+                      )}
+                      {playingFile.format && <span className="np-detail-pill">{playingFile.format}</span>}
+                      {audioDuration > 0 && <span className="np-detail-pill font-mono">{formatTime(audioDuration)}</span>}
+                      {playingFile.tags?.bpm && <span className="np-detail-pill font-mono">{playingFile.tags.bpm} BPM</span>}
+                      {playingFile.tags?.key && <span className="np-detail-pill font-mono">{playingFile.tags.key}</span>}
+                    </div>
+                    {playingFile.folder_label && (
+                      <div className="text-xxs text-muted mt-2 truncate" title={playingFile.file_path}>
+                        <FolderOpen size={11} style={{ display: 'inline', marginRight: '4px', verticalAlign: 'middle' }} />
+                        {playingFile.folder_label}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Right: Full-Height Live Synced Lyrics */}
+                <div className="np-sheet-lyrics">
+                  <div className="text-xs font-semibold text-muted mb-2">
+                    {sheetSynced.length > 0 ? 'Synced Lyrics (click any line to jump)' : 'Lyrics'}
+                  </div>
+                  {sheetSynced.length > 0 ? (
+                    <div className="np-sheet-lyrics-scroll">
+                      {sheetSynced.map((line, idx) => {
+                        const isActive = idx === sheetActiveIdx;
+                        const isPast = sheetActiveIdx >= 0 && idx < sheetActiveIdx;
+                        return (
+                          <button
+                            key={idx}
+                            ref={isActive ? (el) => {
+                              if (el && sheetActiveLyricRef.current !== el) {
+                                sheetActiveLyricRef.current = el;
+                                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                              }
+                            } : null}
+                            type="button"
+                            className={`np-sheet-lyric-line ${isActive ? 'active' : ''} ${isPast ? 'past' : ''}`}
+                            onClick={() => commitSeek(line.seconds)}
+                            title={`Jump to ${line.time}`}
+                          >
+                            {line.text || '♪'}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : sheetPlain ? (
+                    <div className="np-sheet-plain-scroll">{sheetPlain}</div>
+                  ) : (
+                    <div className="np-sheet-empty-lyrics">
+                      <p className="text-sm text-muted">No embedded lyrics for this song yet.</p>
+                      {!playingFile.is_remote_stream && (
+                        <button
+                          type="button"
+                          className="btn-secondary text-xs mt-3"
+                          disabled={isFindingSheetLyrics}
+                          onClick={handleFindSheetLyrics}
+                        >
+                          <Sparkles size={13} /> Find & Embed Synced Lyrics
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Docked Bottom Mini-Player (click bar or track info to expand Now Playing sheet) */}
       {playingFile && (
-        <footer className="audio-player-bar glassify">
+        <footer
+          className="audio-player-bar glassify"
+          style={{ cursor: 'pointer' }}
+          onClick={() => setShowNowPlayingSheet(prev => !prev)}
+          title="Click to expand song details, cover art & synced lyrics"
+        >
           <div className="player-track-info">
-            <Music size={18} className="text-success flex-shrink-0" />
-            <div className="flex flex-col min-w-0">
+            <div className="player-mini-cover">
+              {!miniCoverError && getPlayingCoverUrl(playingFile) ? (
+                <img
+                  src={getPlayingCoverUrl(playingFile)}
+                  alt=""
+                  onError={() => setMiniCoverError(true)}
+                />
+              ) : (
+                <Music size={18} className="text-success" />
+              )}
+            </div>
+            <div className="flex flex-col min-w-0 flex-1">
               <span className="text-sm font-semibold truncate">
                 {playingFile.tags?.title || playingFile.file_name}
               </span>
@@ -4532,16 +4769,24 @@ export default function App() {
                   : (playingFile.tags?.artist || playingFile.format)}
               </span>
             </div>
+            <span className="player-expand-hint" aria-hidden="true">
+              {showNowPlayingSheet ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
+            </span>
           </div>
 
-          <div className="player-controls-col">
+          <div className="player-controls-col" onClick={(e) => e.stopPropagation()}>
             <div className="player-transport">
               <button
                 className="player-ctrl-btn"
                 onClick={() => playAdjacentTrack(-1)}
-                disabled={playingFile.is_remote_stream
-                  ? downloaderResults.findIndex(t => t.id === playingFile.id) <= 0
-                  : files.findIndex(f => f.file_path === playingFile.file_path) <= 0}
+                disabled={(() => {
+                  if (playingFile.is_remote_stream) {
+                    return downloaderResults.findIndex(t => t.id === playingFile.id) <= 0;
+                  }
+                  const activeList = playerQueue.some(f => f.file_path === playingFile.file_path) ? playerQueue : files;
+                  if (playerShuffle || playerRepeat === 'all') return activeList.length <= 1;
+                  return activeList.findIndex(f => f.file_path === playingFile.file_path) <= 0;
+                })()}
                 title="Previous track"
               >
                 <SkipBack size={16} />
@@ -4561,8 +4806,10 @@ export default function App() {
                     const idx = downloaderResults.findIndex(t => t.id === playingFile.id);
                     return idx === -1 || idx >= downloaderResults.length - 1;
                   }
-                  const idx = files.findIndex(f => f.file_path === playingFile.file_path);
-                  return idx === -1 || idx >= files.length - 1;
+                  const activeList = playerQueue.some(f => f.file_path === playingFile.file_path) ? playerQueue : files;
+                  if (playerShuffle || playerRepeat === 'all') return activeList.length <= 1;
+                  const idx = activeList.findIndex(f => f.file_path === playingFile.file_path);
+                  return idx === -1 || idx >= activeList.length - 1;
                 })()}
                 title="Next track"
               >
@@ -4599,7 +4846,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="player-volume">
+          <div className="player-volume" onClick={(e) => e.stopPropagation()}>
             <button
               className="player-ctrl-btn"
               onClick={toggleMute}
