@@ -1468,6 +1468,62 @@ def batch_write_tags_endpoint(req: BatchTagWriteRequest):
     }
 
 
+class BatchPatchTagsRequest(BaseModel):
+    file_paths: list[str]
+    patch: Dict[str, Any]  # Only provided fields are updated; omitted fields stay untouched per file
+
+
+@app.post("/api/batch-patch-tags")
+def batch_patch_tags_endpoint(req: BatchPatchTagsRequest):
+    """
+    Applies a partial metadata patch (e.g. Artist, Album, Album Artist, Genre, Year, Disc #)
+    across many selected tracks at once while preserving each track's unique Title, Track #,
+    Lyrics, and embedded Cover Art.
+    """
+    allowed_fields = {"artist", "album", "album_artist", "genre", "year", "disc_number"}
+    clean_patch = {
+        k: str(v).strip()
+        for k, v in (req.patch or {}).items()
+        if k in allowed_fields and v is not None
+    }
+    if not clean_patch:
+        raise HTTPException(status_code=400, detail="No valid metadata fields provided to update")
+
+    updated_paths = []
+    failed = []
+
+    def _patch_one(fp: str):
+        if not fp or not os.path.isfile(fp):
+            return fp, False, "File not found"
+        try:
+            existing = read_tags(fp) or {}
+            merged = dict(existing)
+            merged.update(clean_patch)
+            ok = write_tags(fp, merged)
+            if not ok:
+                return fp, False, "Could not write tags"
+            return fp, True, ""
+        except Exception as e:
+            return fp, False, str(e)
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for fp, ok, err in pool.map(_patch_one, req.file_paths or []):
+            if ok:
+                updated_paths.append(fp)
+            else:
+                failed.append({"file_path": fp, "error": err})
+
+    return {
+        "success": len(updated_paths) > 0 or len(failed) == 0,
+        "updated_count": len(updated_paths),
+        "failed_count": len(failed),
+        "updated_paths": updated_paths,
+        "failed": failed,
+        "applied_patch": clean_patch,
+    }
+
+
 @app.post("/api/convert")
 def convert_endpoint(req: ConvertRequest):
     """

@@ -117,6 +117,10 @@ export default function MusicPlayerView({
   const [editingTrack, setEditingTrack] = useState(null);
   const [editDraft, setEditDraft] = useState(null);
   const [isSavingTrackEdit, setIsSavingTrackEdit] = useState(false);
+  const [showBatchTagModal, setShowBatchTagModal] = useState(false);
+  const [batchTagDraft, setBatchTagDraft] = useState({});
+  const [batchTagPlaceholders, setBatchTagPlaceholders] = useState({});
+  const [isSavingBatchTags, setIsSavingBatchTags] = useState(false);
 
   // Smart Playlist Song Finder state
   const [showPlaylistFinder, setShowPlaylistFinder] = useState(false);
@@ -1206,6 +1210,84 @@ export default function MusicPlayerView({
     });
   };
 
+  const openBatchTagEditor = () => {
+    if (selectedPaths.length === 0) return;
+    const selectedSet = new Set(selectedPaths);
+    const chosen = tracks.filter((t) => selectedSet.has(t.file_path));
+    const fields = ['artist', 'album', 'album_artist', 'genre', 'year', 'disc_number'];
+    const initialDraft = {};
+    const placeholders = {};
+    fields.forEach((f) => {
+      const vals = [...new Set(chosen.map((t) => String(t.tags?.[f] || '').trim()))];
+      if (vals.length === 1 && vals[0]) {
+        initialDraft[f] = '';
+        placeholders[f] = `Current (all): ${vals[0]}`;
+      } else if (vals.length > 1) {
+        initialDraft[f] = '';
+        placeholders[f] = '<Multiple values — leave empty to keep>';
+      } else {
+        initialDraft[f] = '';
+        placeholders[f] = 'Leave empty to keep unchanged';
+      }
+    });
+    setBatchTagDraft(initialDraft);
+    setBatchTagPlaceholders(placeholders);
+    setShowBatchTagModal(true);
+  };
+
+  const handleSaveBatchTagPatch = async () => {
+    if (selectedPaths.length === 0 || isSavingBatchTags) return;
+    const patch = {};
+    Object.entries(batchTagDraft || {}).forEach(([k, v]) => {
+      if (typeof v === 'string' && v.trim() !== '') {
+        patch[k] = v.trim();
+      }
+    });
+    if (Object.keys(patch).length === 0) {
+      showStatus('Enter at least one field to update across selected songs.', 'warning');
+      return;
+    }
+
+    setIsSavingBatchTags(true);
+    try {
+      const res = await fetch(`${apiBase}/batch-patch-tags`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_paths: selectedPaths,
+          patch,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.updated_count > 0) {
+        const updatedSet = new Set(data.updated_paths || []);
+        setTracks((prev) =>
+          prev.map((t) =>
+            updatedSet.has(t.file_path)
+              ? { ...t, tags: { ...(t.tags || {}), ...patch } }
+              : t
+          )
+        );
+        if (onTrackUpdated) {
+          (data.updated_paths || []).forEach((fp) => onTrackUpdated(fp, patch));
+        }
+        setShowBatchTagModal(false);
+        setSelectedPaths([]);
+        showStatus(
+          `Updated metadata on ${data.updated_count} song(s)` +
+            (data.failed_count > 0 ? ` (${data.failed_count} failed)` : ''),
+          data.failed_count > 0 ? 'warning' : 'success'
+        );
+      } else {
+        showStatus(data.detail || 'Could not update selected songs', 'error');
+      }
+    } catch {
+      showStatus('Network error while batch-updating tags', 'error');
+    } finally {
+      setIsSavingBatchTags(false);
+    }
+  };
+
   const handleSaveQuickTrackEdit = async () => {
     if (!editingTrack || !editDraft || isSavingTrackEdit) return;
     setIsSavingTrackEdit(true);
@@ -2128,6 +2210,16 @@ export default function MusicPlayerView({
                 className="btn-secondary text-xs"
                 style={{ padding: '0.32rem 0.7rem' }}
                 disabled={isBatchPlayerBusy}
+                onClick={openBatchTagEditor}
+                title="Edit Artist, Album, Genre, Year, etc. across all selected songs at once"
+              >
+                <Edit3 size={12} /> Edit Tags Selected
+              </button>
+              <button
+                type="button"
+                className="btn-secondary text-xs"
+                style={{ padding: '0.32rem 0.7rem' }}
+                disabled={isBatchPlayerBusy}
                 onClick={() => handleMoveTracks(selectedPaths)}
               >
                 <FolderInput size={12} /> Move Selected
@@ -2487,6 +2579,83 @@ export default function MusicPlayerView({
         )}
       </aside>
       )}
+      {/* Batch Tag Editor Modal inside Music Player */}
+      {showBatchTagModal && (
+        <div
+          className="overlay"
+          style={{ zIndex: 120 }}
+          onClick={() => {
+            if (!isSavingBatchTags) setShowBatchTagModal(false);
+          }}
+        >
+          <div
+            className="glass-panel"
+            style={{ width: 'min(580px, 92vw)', padding: '1.25rem' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="text-sm font-bold text-primary flex items-center gap-2">
+                <Edit3 size={15} /> Batch Edit Metadata ({selectedPaths.length} songs)
+              </div>
+              <button
+                type="button"
+                className="btn-xs"
+                disabled={isSavingBatchTags}
+                onClick={() => setShowBatchTagModal(false)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <p className="text-xs text-secondary mb-3">
+              Only fields you type into will be updated across the selected songs. Blank fields keep each song&apos;s existing value (Title, Cover Art &amp; Lyrics are always preserved).
+            </p>
+
+            <div className="np-details-grid mb-4">
+              {[
+                ['artist', 'Artist'],
+                ['album', 'Album'],
+                ['album_artist', 'Album Artist'],
+                ['genre', 'Genre'],
+                ['year', 'Year'],
+                ['disc_number', 'Disc #'],
+              ].map(([field, label]) => (
+                <div key={field} className="meta-field">
+                  <label>{label}</label>
+                  <input
+                    type="text"
+                    className="detail-input text-xs"
+                    placeholder={batchTagPlaceholders[field] || 'Leave empty to keep'}
+                    value={batchTagDraft[field] || ''}
+                    onChange={(e) =>
+                      setBatchTagDraft((prev) => ({ ...prev, [field]: e.target.value }))
+                    }
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                className="btn-secondary text-xs"
+                disabled={isSavingBatchTags}
+                onClick={() => setShowBatchTagModal(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-primary text-xs"
+                disabled={isSavingBatchTags}
+                onClick={handleSaveBatchTagPatch}
+              >
+                <Save size={13} /> {isSavingBatchTags ? 'Applying...' : `Apply to ${selectedPaths.length} Songs`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Quick Inline Tag Editor Modal inside Music Player */}
       {editingTrack && editDraft && (
         <div

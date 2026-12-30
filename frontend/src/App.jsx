@@ -2223,6 +2223,73 @@ export default function App() {
   const [deleteConfirmState, setDeleteConfirmState] = useState({ open: false, files: [], title: '', message: '' });
   const [isDeleting, setIsDeleting] = useState(false);
   const [isMovingFiles, setIsMovingFiles] = useState(false);
+  const [showOrgBatchEditModal, setShowOrgBatchEditModal] = useState(false);
+  const [orgBatchDraft, setOrgBatchDraft] = useState({});
+  const [orgBatchPlaceholders, setOrgBatchPlaceholders] = useState({});
+  const [isSavingOrgBatchEdit, setIsSavingOrgBatchEdit] = useState(false);
+
+  const openOrganizerBatchTagEditor = () => {
+    if (selectedOrganizerFiles.length === 0) return;
+    const selectedSet = new Set(selectedOrganizerFiles);
+    const chosen = files.filter((f) => selectedSet.has(f.file_path));
+    const fields = ['artist', 'album', 'album_artist', 'genre', 'year', 'disc_number'];
+    const draft = {};
+    const placeholders = {};
+    fields.forEach((field) => {
+      const vals = [...new Set(chosen.map((f) => String(f.tags?.[field] || '').trim()))];
+      draft[field] = '';
+      if (vals.length === 1 && vals[0]) {
+        placeholders[field] = `Current (all): ${vals[0]}`;
+      } else if (vals.length > 1) {
+        placeholders[field] = '<Multiple values — leave empty to keep>';
+      } else {
+        placeholders[field] = 'Leave empty to keep unchanged';
+      }
+    });
+    setOrgBatchDraft(draft);
+    setOrgBatchPlaceholders(placeholders);
+    setShowOrgBatchEditModal(true);
+  };
+
+  const handleSaveOrganizerBatchPatch = async () => {
+    if (selectedOrganizerFiles.length === 0 || isSavingOrgBatchEdit) return;
+    const patch = {};
+    Object.entries(orgBatchDraft || {}).forEach(([k, v]) => {
+      if (typeof v === 'string' && v.trim() !== '') patch[k] = v.trim();
+    });
+    if (Object.keys(patch).length === 0) {
+      showStatus('Enter at least one field to update across selected tracks.', 'warning');
+      return;
+    }
+    setIsSavingOrgBatchEdit(true);
+    try {
+      const res = await fetch(`${API_BASE}/batch-patch-tags`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_paths: selectedOrganizerFiles, patch }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.updated_count > 0) {
+        (data.updated_paths || []).forEach((fp) => {
+          markFileModified(fp, fp);
+          syncPlayingFileMetadata(fp, patch);
+        });
+        setShowOrgBatchEditModal(false);
+        showStatus(
+          `Updated metadata on ${data.updated_count} track(s)` +
+            (data.failed_count > 0 ? ` (${data.failed_count} failed)` : ''),
+          data.failed_count > 0 ? 'warning' : 'success'
+        );
+        if (scanPath) await performScan(scanPath);
+      } else {
+        showStatus(data.detail || 'Could not update selected tracks', 'error');
+      }
+    } catch {
+      showStatus('Network error while batch-updating tags', 'error');
+    } finally {
+      setIsSavingOrgBatchEdit(false);
+    }
+  };
 
   const handleMoveOrganizerFiles = (pathsToMove) => {
     if (!Array.isArray(pathsToMove) || pathsToMove.length === 0 || isMovingFiles) return;
@@ -3104,6 +3171,15 @@ export default function App() {
                     }}
                   >
                     Clear Selection
+                  </button>
+                  <button 
+                    className="btn-secondary text-xs" 
+                    style={{ padding: '0.4rem 0.8rem' }}
+                    disabled={batchState !== 'idle' || isSavingOrgBatchEdit}
+                    onClick={openOrganizerBatchTagEditor}
+                    title="Batch edit Artist, Album, Genre, Year, etc. across all selected tracks"
+                  >
+                    <Edit3 size={12} /> Edit Tags Selected
                   </button>
                   <button 
                     className="btn-secondary text-xs" 
@@ -6299,6 +6375,83 @@ export default function App() {
             </button>
           </div>
         </footer>
+      )}
+
+      {/* Organizer Batch Tag Editor Modal */}
+      {showOrgBatchEditModal && (
+        <div
+          className="overlay"
+          style={{ zIndex: 120 }}
+          onClick={() => {
+            if (!isSavingOrgBatchEdit) setShowOrgBatchEditModal(false);
+          }}
+        >
+          <div
+            className="glass-panel"
+            style={{ width: 'min(580px, 92vw)', padding: '1.25rem' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="text-sm font-bold text-primary flex items-center gap-2">
+                <Edit3 size={15} /> Batch Edit Metadata ({selectedOrganizerFiles.length} tracks)
+              </div>
+              <button
+                type="button"
+                className="btn-xs"
+                disabled={isSavingOrgBatchEdit}
+                onClick={() => setShowOrgBatchEditModal(false)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <p className="text-xs text-secondary mb-3">
+              Only fields you type into will be updated across the selected tracks. Blank fields keep each track&apos;s existing value (Title, Cover Art &amp; Lyrics are always preserved).
+            </p>
+
+            <div className="np-details-grid mb-4">
+              {[
+                ['artist', 'Artist'],
+                ['album', 'Album'],
+                ['album_artist', 'Album Artist'],
+                ['genre', 'Genre'],
+                ['year', 'Year'],
+                ['disc_number', 'Disc #'],
+              ].map(([field, label]) => (
+                <div key={field} className="meta-field">
+                  <label>{label}</label>
+                  <input
+                    type="text"
+                    className="detail-input text-xs"
+                    placeholder={orgBatchPlaceholders[field] || 'Leave empty to keep'}
+                    value={orgBatchDraft[field] || ''}
+                    onChange={(e) =>
+                      setOrgBatchDraft((prev) => ({ ...prev, [field]: e.target.value }))
+                    }
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                className="btn-secondary text-xs"
+                disabled={isSavingOrgBatchEdit}
+                onClick={() => setShowOrgBatchEditModal(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-primary text-xs"
+                disabled={isSavingOrgBatchEdit}
+                onClick={handleSaveOrganizerBatchPatch}
+              >
+                <Save size={13} /> {isSavingOrgBatchEdit ? 'Applying...' : `Apply to ${selectedOrganizerFiles.length} Tracks`}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Direct Delete Confirmation Modal */}
