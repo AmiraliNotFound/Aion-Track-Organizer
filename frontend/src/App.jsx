@@ -99,6 +99,7 @@ export default function App() {
   const [isScanning, setIsScanning] = useState(false);
   const [isBrowsingFolder, setIsBrowsingFolder] = useState(false);
   const [isIdentifying, setIsIdentifying] = useState(false);
+  const [identifyingPaths, setIdentifyingPaths] = useState({});
   const [isSaving, setIsSaving] = useState(false);
   
   // Tag editor forms
@@ -2123,13 +2124,45 @@ export default function App() {
     }
   };
 
-  const autoIdentify = async (file, forceQuery = null) => {
+  const discardSavedMatch = (filePath) => {
+    if (!filePath) return;
+    setBatchMatches(prev => {
+      if (!prev[filePath]) return prev;
+      const next = { ...prev };
+      delete next[filePath];
+      return next;
+    });
+    if (selectedFile?.file_path === filePath && showDiffModal) {
+      setShowDiffModal(false);
+      setProposedMeta(null);
+    }
+  };
+
+  const openNextSavedMatch = (excludePath = null) => {
+    const nextPath = Object.keys(batchMatches).find(p => p !== excludePath);
+    if (!nextPath) {
+      setShowDiffModal(false);
+      setProposedMeta(null);
+      return;
+    }
+    const nextFile = files.find(f => f.file_path === nextPath);
+    if (nextFile && batchMatches[nextPath]) {
+      openDiffPanel(nextFile, { ...nextFile.tags }, batchMatches[nextPath]);
+    }
+  };
+
+  const autoIdentify = async (file, forceQuery = null, options = {}) => {
+    if (!file?.file_path) return;
     if (!anyFixSelected) {
       showStatus('Select at least one option (Metadata, Cover Photo, or Lyrics) to check.', 'warning');
       return;
     }
+    if (identifyingPaths[file.file_path]) return;
+
+    const { openWhenDone = false } = options;
+    setIdentifyingPaths(prev => ({ ...prev, [file.file_path]: true }));
     setIsIdentifying(true);
-    showStatus(`Identifying track: ${file.file_name}...`, 'info', 0);
+    showStatus(`Auto-matching: ${file.file_name}...`, 'info', 2500);
     try {
       const payload = { 
         file_path: file.file_path,
@@ -2152,16 +2185,27 @@ export default function App() {
       });
       const data = await res.json();
       
-      if (res.ok && data.success) {
-        openDiffPanel(file, { ...file.tags }, data.metadata);
-        showStatus('Track identified. Review changes before saving.', 'success');
+      if (res.ok && data.success && data.metadata) {
+        // Always save match so user can queue multiple songs and review/confirm/discard each at their own pace
+        setBatchMatches(prev => ({ ...prev, [file.file_path]: data.metadata }));
+        if (openWhenDone) {
+          openDiffPanel(file, { ...file.tags }, data.metadata);
+          showStatus('Track identified. Review changes before saving.', 'success');
+        } else {
+          showStatus(`Match saved for "${file.file_name}" — click Review to confirm or discard.`, 'success');
+        }
       } else {
-        showStatus(data.detail || 'Could not identify track', 'error');
+        showStatus(data.detail || `Could not identify "${file.file_name}"`, 'error');
       }
     } catch (err) {
       showStatus('Connection to api failed', 'error');
     } finally {
-      setIsIdentifying(false);
+      setIdentifyingPaths(prev => {
+        const next = { ...prev };
+        delete next[file.file_path];
+        if (Object.keys(next).length === 0) setIsIdentifying(false);
+        return next;
+      });
     }
   };
 
@@ -2930,23 +2974,35 @@ export default function App() {
 
                     <div onClick={(e) => e.stopPropagation()} className="flex items-center gap-1">
                       {batchMatches[file.file_path] ? (
-                        <button 
-                          className="btn-primary text-xs"
-                          style={{ padding: '0.28rem 0.65rem' }}
-                          onClick={() => {
-                            openDiffPanel(file, { ...file.tags }, batchMatches[file.file_path]);
-                          }}
-                        >
-                          Review
-                        </button>
+                        <>
+                          <button 
+                            className="btn-primary text-xs"
+                            style={{ padding: '0.28rem 0.6rem' }}
+                            onClick={() => {
+                              openDiffPanel(file, { ...file.tags }, batchMatches[file.file_path]);
+                            }}
+                            title="Review & confirm saved match"
+                          >
+                            Review
+                          </button>
+                          <button
+                            className="btn-icon-danger"
+                            onClick={() => discardSavedMatch(file.file_path)}
+                            title="Discard saved match"
+                            aria-label="Discard saved match"
+                          >
+                            <X size={12} />
+                          </button>
+                        </>
                       ) : (
                         <button 
                           className="btn-secondary btn-icon-match"
-                          onClick={() => autoIdentify(file)}
-                          title="Auto Match"
+                          disabled={Boolean(identifyingPaths[file.file_path])}
+                          onClick={() => autoIdentify(file, null, { openWhenDone: false })}
+                          title={identifyingPaths[file.file_path] ? 'Matching...' : 'Auto Match (saves result for review)'}
                           aria-label="Auto Match"
                         >
-                          <Sparkles size={13} />
+                          {identifyingPaths[file.file_path] ? <RefreshCw size={13} className="animate-spin" /> : <Sparkles size={13} />}
                         </button>
                       )}
                       <button
@@ -3113,10 +3169,34 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="modal-actions" style={{ marginTop: '1rem', flexShrink: 0 }}>
-                  <button className="btn-secondary" onClick={() => { setShowDiffModal(false); setProposedMeta(null); }}>
-                    Discard
+                <div className="modal-actions" style={{ marginTop: '1rem', flexShrink: 0, flexWrap: 'wrap' }}>
+                  <button
+                    className="btn-danger"
+                    onClick={() => {
+                      const fp = selectedFile?.file_path;
+                      discardSavedMatch(fp);
+                      openNextSavedMatch(fp);
+                    }}
+                    title="Discard this saved match"
+                  >
+                    Discard Match
                   </button>
+                  <button
+                    className="btn-secondary"
+                    onClick={() => { setShowDiffModal(false); setProposedMeta(null); }}
+                    title="Close panel but keep this match saved for later"
+                  >
+                    Keep for Later
+                  </button>
+                  {Object.keys(batchMatches).filter(p => p !== selectedFile?.file_path).length > 0 && (
+                    <button
+                      className="btn-secondary"
+                      onClick={() => openNextSavedMatch(selectedFile?.file_path)}
+                      title="Jump to the next saved match"
+                    >
+                      Next ({Object.keys(batchMatches).filter(p => p !== selectedFile?.file_path).length})
+                    </button>
+                  )}
                   <button
                     className="btn-primary"
                     disabled={isSaving}
@@ -3834,7 +3914,7 @@ export default function App() {
                   <button 
                     className="btn-secondary text-xs flex items-center gap-1"
                     disabled={isIdentifying}
-                    onClick={() => autoIdentify(selectedFile, manualSearchQuery)}
+                    onClick={() => autoIdentify(selectedFile, manualSearchQuery, { openWhenDone: true })}
                   >
                     <Search size={12} /> Search
                   </button>
