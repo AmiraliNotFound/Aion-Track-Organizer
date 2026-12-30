@@ -457,18 +457,75 @@ export default function MusicPlayerView({
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success && data.candidates?.length > 0) {
         const best = data.candidates[0];
+        const nextLyrics = best.plain_lyrics || nowPlayingTrack.tags?.lyrics || '';
+        const nextSynced = best.synced_lyrics || nowPlayingTrack.tags?.synced_lyrics || '';
+
+        // Immediately show in UI
         setFetchedLyricsMap((prev) => ({
           ...prev,
           [nowPlayingTrack.file_path]: {
-            synced_lyrics: best.synced_lyrics || '',
-            plain_lyrics: best.plain_lyrics || '',
+            synced_lyrics: nextSynced,
+            plain_lyrics: nextLyrics,
             source: best.source,
+            saved: false,
           },
         }));
-        showStatus(
-          `Loaded ${best.has_synced ? 'synced LRC' : 'plain'} lyrics from ${best.source}`,
-          'success'
-        );
+
+        // Automatically embed permanently into the audio file (with 1 brief retry if stream handle is closing)
+        const merged = {
+          ...(nowPlayingTrack.tags || {}),
+          lyrics: nextLyrics,
+          synced_lyrics: nextSynced,
+        };
+        const attemptSave = async () => {
+          const saveRes = await fetch(`${apiBase}/write-tags`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              file_path: nowPlayingTrack.file_path,
+              metadata: merged,
+              cover_url: null,
+              organize: false,
+            }),
+          });
+          const saveData = await saveRes.json().catch(() => ({}));
+          return saveRes.ok && saveData.success;
+        };
+
+        let embeddedOk = false;
+        try {
+          embeddedOk = await attemptSave();
+          if (!embeddedOk) {
+            await new Promise((r) => setTimeout(r, 300));
+            embeddedOk = await attemptSave();
+          }
+        } catch {
+          embeddedOk = false;
+        }
+
+        if (embeddedOk) {
+          setTracks((prev) =>
+            prev.map((t) =>
+              t.file_path === nowPlayingTrack.file_path
+                ? { ...t, tags: { ...t.tags, lyrics: nextLyrics, synced_lyrics: nextSynced } }
+                : t
+            )
+          );
+          setFetchedLyricsMap((prev) => {
+            const next = { ...prev };
+            delete next[nowPlayingTrack.file_path];
+            return next;
+          });
+          showStatus(
+            `Found & permanently embedded ${best.has_synced ? 'synced LRC' : 'plain'} lyrics (${best.source})!`,
+            'success'
+          );
+        } else {
+          showStatus(
+            `Loaded ${best.has_synced ? 'synced LRC' : 'plain'} lyrics (${best.source}), but could not write to file right now — click Retry Save.`,
+            'warning'
+          );
+        }
       } else {
         showStatus('No lyrics found for this song.', 'warning');
       }
@@ -509,6 +566,11 @@ export default function MusicPlayerView({
               : t
           )
         );
+        setFetchedLyricsMap((prev) => {
+          const next = { ...prev };
+          delete next[nowPlayingTrack.file_path];
+          return next;
+        });
         showStatus('Lyrics embedded into audio file!', 'success');
       } else {
         showStatus(data.detail || 'Could not embed lyrics (file may be in use)', 'error');
@@ -1082,15 +1144,15 @@ export default function MusicPlayerView({
               <div className="mp-section-header" style={{ marginBottom: '0.45rem' }}>
                 <span>{parsedNowLyrics.length > 0 ? 'Synced Lyrics' : 'Lyrics'}</span>
                 <div className="flex items-center gap-1">
-                  {fetchedLyricsMap[nowPlayingTrack.file_path] && (
+                  {fetchedLyricsMap[nowPlayingTrack.file_path] && !fetchedLyricsMap[nowPlayingTrack.file_path].saved && (
                     <button
                       type="button"
                       className="btn-xs"
                       disabled={isSavingNowLyrics}
                       onClick={handleSaveFetchedLyricsToFile}
-                      title="Embed these fetched lyrics into the audio file"
+                      title="Retry embedding these lyrics into the audio file"
                     >
-                      <Save size={11} /> {isSavingNowLyrics ? 'Saving...' : 'Save to File'}
+                      <Save size={11} /> {isSavingNowLyrics ? 'Saving...' : 'Retry Save'}
                     </button>
                   )}
                   <button
