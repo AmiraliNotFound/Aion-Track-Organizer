@@ -208,6 +208,7 @@ class DownloaderSearchRequest(BaseModel):
     output_dir: Optional[str] = None
     check_library: Optional[bool] = True
     library_dir: Optional[str] = None
+    use_smart_search: Optional[bool] = False
 
 class DownloaderDownloadRequest(BaseModel):
     url: str
@@ -2294,6 +2295,219 @@ def get_config_defaults():
     }
 
 
+def _read_windows_master_volume() -> float:
+    """Reads the current Windows master audio output volume (0.0 to 1.0) via Core Audio COM."""
+    if sys.platform != "win32":
+        return 0.85
+    try:
+        import ctypes
+        from ctypes import POINTER, Structure, byref, c_float, c_uint32, c_void_p
+
+        class _GUID(Structure):
+            _fields_ = [
+                ("Data1", c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+            @classmethod
+            def from_str(cls, s: str):
+                parts = s.strip("{}").split("-")
+                d4 = bytes.fromhex(parts[3] + parts[4])
+                return cls(int(parts[0], 16), int(parts[1], 16), int(parts[2], 16), (ctypes.c_ubyte * 8)(*d4))
+
+        ole32 = ctypes.windll.ole32
+        ole32.CoInitialize(None)
+        clsid_enum = _GUID.from_str("BCDE0395-E52F-467C-8E3D-C4579291692E")
+        iid_enum = _GUID.from_str("A95664D2-9614-4F35-A746-DE8DB63617E6")
+        iid_vol = _GUID.from_str("5CDF2C82-841E-4546-9722-0CF74078229A")
+
+        enum_ptr = c_void_p()
+        if ole32.CoCreateInstance(byref(clsid_enum), None, 23, byref(iid_enum), byref(enum_ptr)) != 0 or not enum_ptr.value:
+            return 0.85
+
+        vt = ctypes.cast(enum_ptr, POINTER(POINTER(c_void_p))).contents
+        get_default = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p, c_uint32, c_uint32, POINTER(c_void_p))(vt[4])
+        dev_ptr = c_void_p()
+        if get_default(enum_ptr, 0, 1, byref(dev_ptr)) != 0 or not dev_ptr.value:
+            return 0.85
+
+        dvt = ctypes.cast(dev_ptr, POINTER(POINTER(c_void_p))).contents
+        activate = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p, POINTER(_GUID), c_uint32, c_void_p, POINTER(c_void_p))(dvt[3])
+        vol_ptr = c_void_p()
+        if activate(dev_ptr, byref(iid_vol), 23, None, byref(vol_ptr)) != 0 or not vol_ptr.value:
+            return 0.85
+
+        vvt = ctypes.cast(vol_ptr, POINTER(POINTER(c_void_p))).contents
+        get_vol = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p, POINTER(c_float))(vvt[9])
+        level = c_float(0.85)
+        if get_vol(vol_ptr, byref(level)) == 0:
+            return max(0.0, min(1.0, round(float(level.value), 3)))
+    except Exception:
+        pass
+    return 0.85
+
+
+@app.get("/api/system/volume")
+def get_system_volume():
+    """Returns the user's current OS master volume (0.0..1.0) for player default volume."""
+    return {"success": True, "volume": _read_windows_master_volume()}
+
+
+_MANAGED_API_KEYS = [
+    {
+        "env_var": "GEMINI_API_KEY",
+        "label": "Google Gemini API Key",
+        "service": "Gemini AI",
+        "description": "Powers Smart Search typo correction, AI metadata referee, and fallback identification.",
+    },
+    {
+        "env_var": "SPOTIFY_CLIENT_ID",
+        "label": "Spotify Client ID",
+        "service": "Spotify",
+        "description": "Optional Spotify Web API credentials for album artwork and metadata enrichment.",
+    },
+    {
+        "env_var": "SPOTIFY_CLIENT_SECRET",
+        "label": "Spotify Client Secret",
+        "service": "Spotify",
+        "description": "Paired secret for Spotify Client ID.",
+    },
+    {
+        "env_var": "DISCOGS_TOKEN",
+        "label": "Discogs Personal Access Token",
+        "service": "Discogs",
+        "description": "Optional Discogs token for detailed album, vinyl, and release year lookup.",
+    },
+    {
+        "env_var": "GENIUS_ACCESS_TOKEN",
+        "label": "Genius Access Token",
+        "service": "Genius",
+        "description": "Optional Genius token for lyrics search fallback.",
+    },
+    {
+        "env_var": "LASTFM_API_KEY",
+        "label": "Last.fm API Key",
+        "service": "Last.fm",
+        "description": "Optional Last.fm key for genre and community tag enrichment.",
+    },
+    {
+        "env_var": "ACOUSTID_CLIENT_KEY",
+        "label": "AcoustID Client Key",
+        "service": "AcoustID",
+        "description": "Audio fingerprinting key (has a built-in default if left empty).",
+    },
+]
+
+
+def _resolve_env_file_path() -> str:
+    app_dir = (os.getenv("AION_APP_DIR") or "").strip()
+    candidates = []
+    if app_dir:
+        candidates.extend([
+            os.path.join(app_dir, "Aion-Track-Organizer", "backend", ".env"),
+            os.path.join(app_dir, ".env"),
+        ])
+    if getattr(sys, "frozen", False):
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(sys.executable)), ".env"))
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    if app_dir and os.path.isdir(os.path.join(app_dir, "Aion-Track-Organizer", "backend")):
+        return os.path.join(app_dir, "Aion-Track-Organizer", "backend", ".env")
+    if app_dir and os.path.isdir(app_dir):
+        return os.path.join(app_dir, ".env")
+    return candidates[-1]
+
+
+def _mask_secret(val: str) -> str:
+    s = (val or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "•" * len(s)
+    return f"{s[:4]}{'•' * min(12, len(s) - 8)}{s[-4:]}"
+
+
+@app.get("/api/settings/api-keys")
+def get_api_keys_settings():
+    """Returns configured API keys (masked + value for local Settings editor) and active .env path."""
+    items = []
+    for meta in _MANAGED_API_KEYS:
+        env_var = meta["env_var"]
+        raw_val = (os.getenv(env_var) or "").strip()
+        configured = is_valid_key(raw_val) if env_var != "ACOUSTID_CLIENT_KEY" else bool(raw_val)
+        items.append({
+            **meta,
+            "configured": configured,
+            "masked": _mask_secret(raw_val) if configured else "",
+            "value": raw_val if configured else "",
+        })
+    return {
+        "success": True,
+        "env_path": _resolve_env_file_path(),
+        "keys": items,
+    }
+
+
+class ApiKeysUpdateRequest(BaseModel):
+    keys: Dict[str, str]
+
+
+@app.post("/api/settings/api-keys")
+def save_api_keys_settings(req: ApiKeysUpdateRequest):
+    """Saves user-provided API keys to the local .env file and updates runtime env immediately."""
+    allowed = {m["env_var"] for m in _MANAGED_API_KEYS}
+    updates = {k: str(v or "").strip() for k, v in (req.keys or {}).items() if k in allowed}
+    env_path = _resolve_env_file_path()
+    os.makedirs(os.path.dirname(env_path), exist_ok=True)
+
+    existing_lines = []
+    if os.path.isfile(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            existing_lines = f.readlines()
+
+    handled = set()
+    new_lines = []
+    for line in existing_lines:
+        stripped = line.strip()
+        matched_key = None
+        for k in updates:
+            if stripped.startswith(f"{k}="):
+                matched_key = k
+                break
+        if matched_key is not None:
+            handled.add(matched_key)
+            val = updates[matched_key]
+            if val:
+                new_lines.append(f"{matched_key}={val}\n")
+        else:
+            new_lines.append(line)
+
+    for k, val in updates.items():
+        if k not in handled and val:
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] += "\n"
+            new_lines.append(f"{k}={val}\n")
+
+    with open(env_path, "w", encoding="utf-8") as f:
+        f.writelines(new_lines)
+
+    # Apply live to os.environ and backend.apis module globals
+    import backend.apis as _apis_mod
+    for k, val in updates.items():
+        if val:
+            os.environ[k] = val
+        else:
+            os.environ.pop(k, None)
+    _apis_mod.GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+    _apis_mod.ACOUSTID_CLIENT_KEY = os.getenv("ACOUSTID_CLIENT_KEY", "8Wa5ZCcZ")
+
+    return {"success": True, "env_path": env_path, "updated": list(updates.keys())}
+
+
 @app.get("/api/downloader/providers")
 def get_downloader_providers():
     """Return all registered music website scrapers (active + planned)."""
@@ -2320,13 +2534,73 @@ def search_downloader(req: DownloaderSearchRequest):
     target_new_limit = max(1, min(int(req.limit or 50), 100))
     mode = (req.search_mode or "artist").strip().lower()
 
-    # Step 1: When searching by Singer/Artist, verify & correct the artist name via APIs
+    # Step 1: Smart API Search (typo-fixing & canonical resolution) when enabled
     resolved_artist = None
+    smart_search_info = None
     search_queries = [query]
-    if mode == "artist":
-        resolved_artist = resolve_artist_name(query)
-        if resolved_artist.get("search_queries"):
-            search_queries = resolved_artist["search_queries"]
+    if req.use_smart_search:
+        # Try Gemini first for smart typo-correction & English/Persian normalization
+        gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+        if gemini_key and is_valid_key(gemini_key):
+            try:
+                import json as _json
+                import google.generativeai as _genai
+                _genai.configure(api_key=gemini_key)
+                _model_name = (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+                _model = _genai.GenerativeModel(_model_name)
+                _prompt = (
+                    f"You are a music search query corrector. The user searched for: {query!r} "
+                    f"(mode: {mode}). Fix any spelling mistakes or typos and return ONLY valid JSON: "
+                    '{"corrected_query": "...", "canonical_artist": "...", "canonical_title": "...", '
+                    '"persian_query": "..."} (leave empty string if not applicable).'
+                )
+                _resp = _model.generate_content(_prompt)
+                _txt = _extract_gemini_response_text(_resp) or ""
+                _m = re.search(r"\{[\s\S]*\}", _txt)
+                if _m:
+                    _parsed = _json.loads(_m.group(0))
+                    _corr = str(_parsed.get("corrected_query") or "").strip()
+                    _art = str(_parsed.get("canonical_artist") or "").strip()
+                    _tit = str(_parsed.get("canonical_title") or "").strip()
+                    _fa = str(_parsed.get("persian_query") or "").strip()
+                    _qs = []
+                    for _q in (_corr, _fa, query):
+                        if _q and _q.lower() not in [x.lower() for x in _qs]:
+                            _qs.append(_q)
+                    if _qs:
+                        search_queries = _qs
+                    smart_search_info = {
+                        "source": "Gemini AI",
+                        "corrected_query": _corr or query,
+                        "canonical_artist": _art,
+                        "canonical_title": _tit,
+                        "persian_query": _fa,
+                    }
+                    if _art:
+                        resolved_artist = {
+                            "canonical_name": _art,
+                            "persian_name": _fa if mode == "artist" else "",
+                            "source": "Gemini AI",
+                            "search_queries": search_queries,
+                        }
+            except Exception as _e:
+                print(f"[SmartSearch] Gemini fallback: {_e}")
+
+        # Fallback or complement with MusicBrainz/iTunes artist resolution
+        if not resolved_artist and mode in ("artist", "all"):
+            resolved_artist = resolve_artist_name(search_queries[0])
+            if resolved_artist and resolved_artist.get("search_queries"):
+                for _sq in resolved_artist["search_queries"]:
+                    if _sq and _sq.lower() not in [x.lower() for x in search_queries]:
+                        search_queries.append(_sq)
+                if not smart_search_info and resolved_artist.get("canonical_name"):
+                    smart_search_info = {
+                        "source": resolved_artist.get("source", "API"),
+                        "corrected_query": resolved_artist["canonical_name"],
+                        "canonical_artist": resolved_artist["canonical_name"],
+                        "canonical_title": "",
+                        "persian_query": resolved_artist.get("persian_name", ""),
+                    }
 
     # Fetch a large deduplicated pool so we still have up to 50 non-local songs after library matching
     pool_limit = max(150, target_new_limit * 3)
@@ -2353,6 +2627,35 @@ def search_downloader(req: DownloaderSearchRequest):
 
         if req.include_remixes is False:
             results = [r for r in results if not r.get("is_remix")]
+
+        # If Smart Search is enabled and we resolved a specific artist or title, filter out unrelated noise
+        if req.use_smart_search and smart_search_info:
+            _want_artist = (smart_search_info.get("canonical_artist") or "").strip().lower()
+            _want_title = (smart_search_info.get("canonical_title") or "").strip().lower()
+            _want_fa = (smart_search_info.get("persian_query") or "").strip().lower()
+            if _want_artist or _want_title or _want_fa:
+                _filtered = []
+                for _item in results:
+                    _hay = " ".join([
+                        str(_item.get("artist") or ""),
+                        str(_item.get("title") or ""),
+                        str(_item.get("raw_title") or ""),
+                    ]).lower()
+                    _ok = False
+                    if mode == "artist" and _want_artist:
+                        _ok = (_want_artist in _hay) or (bool(_want_fa) and _want_fa in _hay)
+                    elif mode == "title" and _want_title:
+                        _ok = (_want_title in _hay) or (bool(_want_fa) and _want_fa in _hay)
+                    else:
+                        _ok = (
+                            (bool(_want_artist) and _want_artist in _hay)
+                            or (bool(_want_title) and _want_title in _hay)
+                            or (bool(_want_fa) and _want_fa in _hay)
+                        )
+                    if _ok:
+                        _filtered.append(_item)
+                if _filtered:
+                    results = _filtered
 
         # Step 2: Check local music library + download folder to tag tracks that already exist
         target_dir = (req.output_dir or "").strip() or _default_download_dir()
@@ -2388,6 +2691,7 @@ def search_downloader(req: DownloaderSearchRequest):
             "query": query,
             "search_mode": data.get("search_mode", mode),
             "resolved_artist": resolved_artist,
+            "smart_search": smart_search_info,
             "total": len(final_results),
             "new_count": new_count,
             "existing_count": existing_count,

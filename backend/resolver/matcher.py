@@ -125,11 +125,14 @@ def score_candidate(clues: Dict[str, Any], cand: Dict[str, Any]) -> Tuple[float,
         elif artist_sim >= 0.65:
             reasons.append("Artist matched")
 
-        # Hard penalty if either title or artist is completely unrelated
-        if title_sim < 0.35:
-            score -= 22.0
-        if artist_sim < 0.30:
-            score -= 20.0
+        # Hard gate: if both artist and title clues exist, NEVER let a wrong-artist or wrong-song
+        # candidate score high just from duration + cover art bonuses!
+        if title_sim < 0.48 or artist_sim < 0.42:
+            if title_sim < 0.48:
+                reasons.append("Rejected: title mismatch")
+            if artist_sim < 0.42:
+                reasons.append("Rejected: artist mismatch")
+            return max(0.0, min(28.0, round(score * 0.45, 1))), reasons
     else:
         # Only a single combined query (e.g., manual search or filename without separator)
         target = manual_query or clue_title
@@ -143,9 +146,10 @@ def score_candidate(clues: Dict[str, Any], cand: Dict[str, Any]) -> Tuple[float,
         elif best_sim >= 0.60:
             reasons.append("Query matched")
         else:
-            score -= 18.0
+            reasons.append("Weak query match")
+            return max(0.0, min(32.0, round(score * 0.5, 1))), reasons
 
-    # 2. Exact audio duration matching (up to +22 points, or -16 penalty)
+    # 2. Exact audio duration matching (up to +22 points, or strong penalty)
     if clue_dur and c_dur and c_dur > 0:
         diff = abs(float(clue_dur) - float(c_dur))
         if diff <= 2.0:
@@ -158,8 +162,11 @@ def score_candidate(clues: Dict[str, Any], cand: Dict[str, Any]) -> Tuple[float,
             score += 7.0
         elif diff <= 20.0:
             score += 1.0
-        elif diff > 35.0:
-            score -= 16.0
+        elif diff > 45.0:
+            score -= 25.0
+            reasons.append(f"Duration mismatch ({int(round(diff))}s off)")
+        elif diff > 25.0:
+            score -= 14.0
             reasons.append(f"Duration mismatch ({int(round(diff))}s off)")
 
     # 3. Album & Year confirmation (up to +10 points)
@@ -261,7 +268,7 @@ def merge_winning_candidates(
 
     scored.sort(key=lambda x: x["score"], reverse=True)
     best = scored[0]
-    if best["score"] < 35.0:
+    if best["score"] < 50.0:
         return None
 
     # Gather all agreeing candidates from OTHER official sources to build consensus

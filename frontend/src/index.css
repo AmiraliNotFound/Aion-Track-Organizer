@@ -641,7 +641,7 @@ textarea:focus-visible,
 
 .table-header {
   display: grid;
-  grid-template-columns: 32px minmax(0, 1fr) 82px 72px 170px 128px;
+  grid-template-columns: 32px minmax(0, 1fr) 82px 180px 128px;
   align-items: center;
   gap: 0.75rem;
   padding: 0.6rem 1rem;
@@ -658,7 +658,7 @@ textarea:focus-visible,
 
 .file-row {
   display: grid;
-  grid-template-columns: 32px minmax(0, 1fr) 82px 72px 170px 128px;
+  grid-template-columns: 32px minmax(0, 1fr) 82px 180px 128px;
   align-items: center;
   gap: 0.75rem;
   padding: 0.6rem 1rem;
@@ -2915,4 +2915,106 @@ textarea:focus-visible,
   .downloader-results-list {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* =========================================================
+   Modern Aesthetic Checkboxes (Global)
+   ========================================================= */
+input[type="checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 17px;
+  height: 17px;
+  min-width: 17px;
+  border-radius: 5px;
+  border: 1.5px solid var(--color-rule-strong);
+  background: rgba(255, 255, 255, 0.04);
+  display: inline-grid;
+  place-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, border-color 140ms ease,
+    box-shadow 140ms ease, transform 120ms ease;
+}
+
+input[type="checkbox"]:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+}
+
+input[type="checkbox"]:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+input[type="checkbox"]:checked {
+  border-color: var(--color-accent);
+  background: linear-gradient(135deg, var(--color-accent), var(--color-accent-hover));
+  box-shadow: 0 0 0 1px var(--color-accent-border), 0 2px 8px rgba(56, 189, 248, 0.25);
+}
+
+input[type="checkbox"]:checked::after {
+  content: "";
+  width: 9px;
+  height: 5px;
+  border-left: 2px solid #ffffff;
+  border-bottom: 2px solid #ffffff;
+  transform: rotate(-45deg) translate(0.5px, -0.8px);
+  display: block;
+}
+
+input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* =========================================================
+   Centered Lyrics Everywhere (Organizer, Player & Now Sheet)
+   ========================================================= */
+.textarea-lyrics,
+.synced-lyrics-list,
+.mp-lyrics-scroll,
+.mp-plain-lyrics-scroll,
+.now-sheet-lyrics-scroll,
+.now-sheet-plain-lyrics {
+  text-align: center !important;
+}
+
+.synced-line,
+.synced-line-btn,
+.mp-lyric-line,
+.now-sheet-lyric-line {
+  justify-content: center !important;
+  text-align: center !important;
+}
+
+/* Player Multi-Select Batch Toolbar */
+.mp-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  padding: 0.5rem 0.75rem;
+  margin-bottom: 0.5rem;
+  border-radius: var(--radius-part);
+  background: var(--color-accent-soft);
+  border: 1px solid var(--color-accent-border);
+}
+
+.mp-track-row.selected {
+  background: var(--color-accent-soft);
+  border-color: var(--color-accent-border);
+}
+
+/* Settings API Keys Manager */
+.api-key-row {
+  padding: 0.65rem 0.75rem;
+  border-radius: var(--radius-part);
+  background: var(--color-input);
+  border: 1px solid var(--color-rule);
 }

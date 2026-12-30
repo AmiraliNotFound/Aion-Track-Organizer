@@ -38,7 +38,10 @@ import {
   Palette,
   Headphones,
   ChevronUp,
-  ChevronDown
+  ChevronDown,
+  KeyRound,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import MusicPlayerView from './MusicPlayerView';
 
@@ -135,8 +138,30 @@ export default function App() {
   const [playerRepeat, setPlayerRepeat] = useState('off'); // 'off' | 'all' | 'one'
   const [showNowPlayingSheet, setShowNowPlayingSheet] = useState(false);
   const [miniCoverError, setMiniCoverError] = useState(false);
+  const [detailCoverError, setDetailCoverError] = useState(false);
+  const [detailCoverTick, setDetailCoverTick] = useState(0);
   const [isFindingSheetLyrics, setIsFindingSheetLyrics] = useState(false);
   const sheetActiveLyricRef = useRef(null);
+
+  // Sync default audio player volume with the user's current laptop system volume on startup
+  useEffect(() => {
+    fetch(`${API_BASE}/system/volume`)
+      .then((r) => r.json())
+      .then((data) => {
+        if (data && data.success && typeof data.volume === 'number' && !Number.isNaN(data.volume)) {
+          const clamped = Math.max(0, Math.min(1, data.volume));
+          setAudioVolume(clamped);
+          if (audioRef.current) {
+            audioRef.current.volume = clamped;
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    setDetailCoverError(false);
+  }, [selectedFile?.file_path, detailCoverTick]);
 
   useEffect(() => {
     setMiniCoverError(false);
@@ -481,13 +506,15 @@ export default function App() {
 
   // Transcoder State
   const [selectedTranscodeFiles, setSelectedTranscodeFiles] = useState([]);
+  const [nonMp3Only, setNonMp3Only] = useState(false);
   const [targetFormat, setTargetFormat] = useState('mp3');
-  const [targetBitrate, setTargetBitrate] = useState('320k');
   const [deleteSource, setDeleteSource] = useState(false);
   const [transcodeProgress, setTranscodeProgress] = useState({});
 
   // Music Downloader (Web Scraper) State
   const [scraperProviders, setScraperProviders] = useState([]);
+  const [useSmartSearch, setUseSmartSearch] = useState(true);
+  const [smartSearchInfo, setSmartSearchInfo] = useState(null);
   const [downloaderSearchMode, setDownloaderSearchMode] = useState('artist');
   const [downloaderQuery, setDownloaderQuery] = useState('');
   const [downloaderResults, setDownloaderResults] = useState([]);
@@ -551,6 +578,7 @@ export default function App() {
           output_dir: downloadOutputDir || scanPath || undefined,
           check_library: checkLibraryExists,
           library_dir: checkLibraryExists ? (libraryCheckDir || scanPath || undefined) : undefined,
+          use_smart_search: useSmartSearch,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -561,6 +589,7 @@ export default function App() {
         setDownloaderExistingCount(data.existing_count || 0);
         setDownloaderNewCount(data.new_count ?? list.filter(x => !x.already_exists).length);
         setResolvedArtistInfo(data.resolved_artist || null);
+        setSmartSearchInfo(data.smart_search || null);
         if (list.length === 0) {
           showStatus(`No songs found for "${q}"`, 'info');
         } else {
@@ -792,6 +821,51 @@ export default function App() {
   const [providerStatuses, setProviderStatuses] = useState({});
   const [isLoadingProviders, setIsLoadingProviders] = useState(false);
   const [settingsSubTab, setSettingsSubTab] = useState('pipeline');
+  const [apiKeysList, setApiKeysList] = useState([]);
+  const [apiKeyDrafts, setApiKeyDrafts] = useState({});
+  const [revealedApiKeys, setRevealedApiKeys] = useState({});
+  const [isSavingApiKeys, setIsSavingApiKeys] = useState(false);
+  const [apiKeysEnvPath, setApiKeysEnvPath] = useState('');
+
+  const fetchApiKeys = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/settings/api-keys`);
+      const data = await res.json();
+      if (res.ok && data.success && Array.isArray(data.keys)) {
+        setApiKeysList(data.keys);
+        setApiKeysEnvPath(data.env_path || '');
+        const drafts = {};
+        data.keys.forEach((k) => {
+          drafts[k.env_var] = k.value || '';
+        });
+        setApiKeyDrafts(drafts);
+      }
+    } catch (err) {
+      console.error('Failed to fetch API keys:', err);
+    }
+  };
+
+  const handleSaveApiKeys = async () => {
+    setIsSavingApiKeys(true);
+    try {
+      const res = await fetch(`${API_BASE}/settings/api-keys`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keys: apiKeyDrafts }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        showStatus('API keys saved to local .env & applied live!', 'success');
+        await Promise.all([fetchApiKeys(), fetchProviderStatuses()]);
+      } else {
+        showStatus(data.detail || 'Failed to save API keys', 'error');
+      }
+    } catch {
+      showStatus('Network error while saving API keys', 'error');
+    } finally {
+      setIsSavingApiKeys(false);
+    }
+  };
 
   const fetchProviderStatuses = async () => {
     setIsLoadingProviders(true);
@@ -857,6 +931,7 @@ export default function App() {
     const initAppConfig = async () => {
       try {
         await fetchProviderStatuses();
+        await fetchApiKeys();
 
         // Fetch active model
         const configRes = await fetch(`${API_BASE}/gemini/config`);
@@ -1207,7 +1282,10 @@ export default function App() {
   };
 
   const runBatchResolveAndEmbed = async () => {
-    if (selectedOrganizerFiles.length === 0) return;
+    if (selectedOrganizerFiles.length === 0) {
+      showStatus('Select at least one track first.', 'warning');
+      return;
+    }
     if (!anyFixSelected) {
       showStatus('Select at least one option (Metadata, Cover Photo, or Lyrics) to fix.', 'warning');
       return;
@@ -1228,76 +1306,89 @@ export default function App() {
     setBatchProgress({
       current: 0,
       total: targets.length,
-      text: 'Resolving official metadata & embedding...'
+      text: `Resolving & embedding ${targets.length} track(s)...`
     });
+    showStatus(`Resolving official metadata for ${targets.length} track(s)...`, 'info');
 
-    let count = 0;
+    let completed = 0;
     let embeddedCount = 0;
     let skippedCount = 0;
     let firstError = '';
     const succeededPaths = [];
+    const CONCURRENCY = 3;
+    let cursor = 0;
 
-    for (const filePath of targets) {
-      await waitIfPaused();
-      if (batchStoppedRef.current) break;
+    const worker = async () => {
+      while (cursor < targets.length) {
+        await waitIfPaused();
+        if (batchStoppedRef.current) break;
 
-      count++;
-      const shortName = filePath.split(/[/\\]/).pop() || filePath;
-      setBatchProgress(prev => ({
-        ...prev,
-        current: count,
-        text: `Resolving & embedding (${count}/${targets.length}): ${shortName}`
-      }));
+        const filePath = targets[cursor++];
+        if (!filePath) break;
+        const shortName = filePath.split(/[/\\]/).pop() || filePath;
+        setBatchProgress(prev => ({
+          ...prev,
+          text: `Resolving & embedding (${completed + 1}/${targets.length}): ${shortName}`
+        }));
 
-      const controller = new AbortController();
-      batchAbortControllerRef.current = controller;
+        const controller = new AbortController();
+        batchAbortControllerRef.current = controller;
 
-      try {
-        const res = await fetch(`${API_BASE}/resolve-and-embed`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            file_paths: [filePath],
-            resolver_mode: resolverMode,
-            fallback_to_pipeline: true,
-            min_confidence: 40.0,
-            organize: organizeEnabled,
-            organize_pattern: organizePattern || '{artist} - {title}',
-            output_directory: customOutDir || null,
-            pipeline: pipelineOrder.filter(s => s.enabled).map(s => s.id),
-            use_gemini_final: useGeminiFinal,
-            fix_metadata: fixOptions.metadata,
-            fix_cover: fixOptions.cover,
-            fix_lyrics: fixOptions.lyrics
-          })
-        });
-        const data = await res.json().catch(() => ({}));
-        const r0 = (data.results && data.results[0]) || {};
-        if (res.ok && data.embedded > 0) {
-          embeddedCount++;
-          succeededPaths.push(filePath);
-          markFileModified(r0.saved_path || filePath, filePath);
-        } else {
-          skippedCount++;
-          if (!firstError) {
-            firstError = r0.error || data.detail || `HTTP ${res.status}`;
+        try {
+          const res = await fetch(`${API_BASE}/resolve-and-embed`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              file_paths: [filePath],
+              resolver_mode: resolverMode,
+              fallback_to_pipeline: false,
+              min_confidence: 50.0,
+              organize: organizeEnabled,
+              organize_pattern: organizePattern || '{artist} - {title}',
+              output_directory: customOutDir || null,
+              pipeline: pipelineOrder.filter(s => s.enabled).map(s => s.id),
+              use_gemini_final: useGeminiFinal,
+              fix_metadata: fixOptions.metadata,
+              fix_cover: fixOptions.cover,
+              fix_lyrics: fixOptions.lyrics
+            })
+          });
+          const data = await res.json().catch(() => ({}));
+          const r0 = (data.results && data.results[0]) || {};
+          if (res.ok && data.embedded > 0) {
+            embeddedCount++;
+            succeededPaths.push(filePath);
+            markFileModified(r0.saved_path || filePath, filePath);
+          } else {
+            skippedCount++;
+            if (!firstError) {
+              firstError = r0.error || data.detail || `HTTP ${res.status}`;
+            }
+            console.warn(`Batch resolve-and-embed skipped ${shortName}:`, r0.error || data.detail);
           }
-          console.warn(`Batch resolve-and-embed skipped ${shortName}:`, r0.error || data.detail);
-        }
-      } catch (err) {
-        if (err.name === 'AbortError') break;
-        skippedCount++;
-        if (!firstError) firstError = err.message || 'Network error';
-        console.error(`Batch resolve-and-embed error for ${shortName}:`, err);
-      } finally {
-        if (batchAbortControllerRef.current === controller) {
-          batchAbortControllerRef.current = null;
+        } catch (err) {
+          if (err.name === 'AbortError') break;
+          skippedCount++;
+          if (!firstError) firstError = err.message || 'Network error';
+          console.error(`Batch resolve-and-embed error for ${shortName}:`, err);
+        } finally {
+          completed++;
+          setBatchProgress(prev => ({
+            ...prev,
+            current: completed,
+            text: `Processed ${completed}/${targets.length}: ${shortName}`
+          }));
+          if (batchAbortControllerRef.current === controller) {
+            batchAbortControllerRef.current = null;
+          }
         }
       }
+    };
 
-      if (batchStoppedRef.current) break;
-    }
+    await Promise.all(
+      Array.from({ length: Math.min(CONCURRENCY, targets.length) }, () => worker())
+    );
 
     const wasStopped = batchStoppedRef.current;
     batchPausedRef.current = false;
@@ -1306,6 +1397,7 @@ export default function App() {
     setBatchState('idle');
 
     if (succeededPaths.length > 0) {
+      setDetailCoverTick(t => t + 1);
       setSelectedOrganizerFiles(prev => prev.filter(p => !succeededPaths.includes(p)));
       setBatchMatches(prev => {
         const next = { ...prev };
@@ -2166,11 +2258,27 @@ export default function App() {
     );
   };
 
+  const isNonMp3File = (f) => {
+    const fmt = String(f.format || '').toLowerCase();
+    const name = String(f.file_name || '').toLowerCase();
+    return fmt !== 'mp3' && !name.endsWith('.mp3');
+  };
+
+  const transcoderVisibleFiles = nonMp3Only ? files.filter(isNonMp3File) : files;
+
   const handleToggleTranscodeSelectAll = () => {
-    if (files.length > 0 && selectedTranscodeFiles.length === files.length) {
+    if (transcoderVisibleFiles.length > 0 && transcoderVisibleFiles.every(f => selectedTranscodeFiles.includes(f.file_path))) {
       setSelectedTranscodeFiles([]);
     } else {
-      setSelectedTranscodeFiles(files.map(f => f.file_path));
+      setSelectedTranscodeFiles(transcoderVisibleFiles.map(f => f.file_path));
+    }
+  };
+
+  const handleToggleNonMp3Only = (checked) => {
+    setNonMp3Only(checked);
+    if (checked) {
+      const nonMp3Paths = files.filter(isNonMp3File).map(f => f.file_path);
+      setSelectedTranscodeFiles(nonMp3Paths);
     }
   };
 
@@ -2180,7 +2288,7 @@ export default function App() {
       return;
     }
 
-    showStatus(`Starting conversion of ${selectedTranscodeFiles.length} file(s)...`, 'info', 0);
+    showStatus(`Starting conversion of ${selectedTranscodeFiles.length} file(s) at highest quality...`, 'info', 0);
     
     for (const filePath of selectedTranscodeFiles) {
       setTranscodeProgress(prev => ({ ...prev, [filePath]: 'converting' }));
@@ -2191,7 +2299,7 @@ export default function App() {
           body: JSON.stringify({
             file_path: filePath,
             target_format: targetFormat,
-            bitrate: targetBitrate,
+            bitrate: '320k',
             delete_source: deleteSource
           })
         });
@@ -2514,7 +2622,6 @@ export default function App() {
                   </span>
                   <span>File Name</span>
                   <span>Size</span>
-                  <span>Format</span>
                   <span>Tags Info</span>
                   <span>Action</span>
                 </div>
@@ -2552,15 +2659,10 @@ export default function App() {
                       </button>
                       <div className="file-name-cell min-w-0">
                         <span>{file.file_name}</span>
-                        <span className="file-path-sub">{file.file_path}</span>
                       </div>
                     </div>
                     
                     <span>{file.file_size_mb} MB</span>
-                    
-                    <span>
-                      <span className="badge badge-lyrics">{file.format}</span>
-                    </span>
                     
                     <div className="flex gap-2" style={{ flexWrap: 'wrap' }}>
                       {isUnsaved ? (
@@ -2841,11 +2943,16 @@ export default function App() {
 
                 {/* Cover art preview */}
                 <div className="cover-wrapper">
-                  {editedMeta?.has_cover ? (
-                    <div className="cover-placeholder text-center">
-                      <ImageIcon size={32} className="text-muted" />
-                      <span>Cover Embedded</span>
-                    </div>
+                  {(editedMeta?.cover_url || (!detailCoverError && selectedFile?.file_path)) ? (
+                    <img
+                      className="cover-img"
+                      src={
+                        editedMeta?.cover_url ||
+                        `${API_BASE}/cover?path=${encodeURIComponent(selectedFile.file_path)}&t=${detailCoverTick}`
+                      }
+                      alt={editedMeta?.title || selectedFile.file_name}
+                      onError={() => setDetailCoverError(true)}
+                    />
                   ) : (
                     <div className="cover-placeholder text-center">
                       <ImageIcon size={32} />
@@ -3700,6 +3807,14 @@ export default function App() {
                     />
                     Include Remixes
                   </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer" title="Use AI / Music APIs to fix typos, resolve exact artist & song names, and filter strictly to matching tracks">
+                    <input
+                      type="checkbox"
+                      checked={useSmartSearch}
+                      onChange={(e) => setUseSmartSearch(e.target.checked)}
+                    />
+                    Smart API search (fix typos &amp; exact results)
+                  </label>
                   <label className="flex items-center gap-1.5 cursor-pointer">
                     <input
                       type="checkbox"
@@ -3733,6 +3848,12 @@ export default function App() {
                         {resolvedArtistInfo.persian_name && resolvedArtistInfo.persian_name !== resolvedArtistInfo.canonical_name
                           ? ` (${resolvedArtistInfo.persian_name})`
                           : ''}
+                      </span>
+                    )}
+                    {smartSearchInfo && smartSearchInfo.corrected_query && (
+                      <span className="summary-chip" title={`Smart Search via ${smartSearchInfo.source}`}>
+                        <Sparkles size={11} style={{ marginRight: 4 }} />
+                        Smart: {smartSearchInfo.corrected_query}
                       </span>
                     )}
                   </span>
@@ -3878,62 +3999,66 @@ export default function App() {
               {/* Target Formats */}
               <div className="transcoder-controls">
                 <div className="meta-field">
-                  <label>Target Format</label>
+                  <label>Target Format (Always Highest Quality)</label>
                   <select 
                     className="detail-input"
                     value={targetFormat}
                     onChange={(e) => setTargetFormat(e.target.value)}
                   >
-                    <option value="mp3">MP3 (Lossy)</option>
-                    <option value="m4a">M4A (AAC - Lossy)</option>
+                    <option value="mp3">MP3 (320 kbps Highest)</option>
+                    <option value="m4a">M4A (AAC 320 kbps Highest)</option>
                     <option value="flac">FLAC (Lossless)</option>
                     <option value="wav">WAV (PCM - Uncompressed)</option>
-                    <option value="ogg">OGG (Vorbis)</option>
+                    <option value="ogg">OGG (Vorbis Highest)</option>
                   </select>
                 </div>
-                
-                {['mp3', 'm4a', 'ogg'].includes(targetFormat) && (
-                  <div className="meta-field">
-                    <label>Target Bitrate</label>
-                    <select 
-                      className="detail-input"
-                      value={targetBitrate}
-                      onChange={(e) => setTargetBitrate(e.target.value)}
-                    >
-                      <option value="320k">320 kbps (High)</option>
-                      <option value="256k">256 kbps (Medium-High)</option>
-                      <option value="192k">192 kbps (Medium)</option>
-                      <option value="128k">128 kbps (Standard)</option>
-                    </select>
-                  </div>
-                )}
               </div>
 
-              <label className="text-sm flex items-center gap-2 cursor-pointer">
-                <input 
-                  type="checkbox" 
-                  checked={deleteSource}
-                  onChange={(e) => setDeleteSource(e.target.checked)}
-                />
-                Delete original file after successful conversion
-              </label>
+              <div className="flex items-center gap-5 flex-wrap">
+                <label className="text-sm flex items-center gap-2 cursor-pointer">
+                  <input 
+                    type="checkbox" 
+                    checked={nonMp3Only}
+                    onChange={(e) => handleToggleNonMp3Only(e.target.checked)}
+                  />
+                  Only show &amp; select non-MP3 files ({files.filter(isNonMp3File).length})
+                </label>
+
+                <label className="text-sm flex items-center gap-2 cursor-pointer">
+                  <input 
+                    type="checkbox" 
+                    checked={deleteSource}
+                    onChange={(e) => setDeleteSource(e.target.checked)}
+                  />
+                  Delete original file after successful conversion
+                </label>
+              </div>
 
               {/* Scanned files checklist */}
               <div>
                 <div className="flex items-center justify-between gap-2 mb-2">
-                  <label className="text-xs font-semibold text-secondary">SELECT FILES TO CONVERT:</label>
+                  <label className="text-xs font-semibold text-secondary">
+                    SELECT FILES TO CONVERT{nonMp3Only ? ' (NON-MP3 ONLY)' : ''}:
+                  </label>
                   <label className="text-xs flex items-center gap-2 cursor-pointer text-primary">
                     <input
                       type="checkbox"
-                      disabled={files.length === 0}
-                      checked={files.length > 0 && selectedTranscodeFiles.length === files.length}
+                      disabled={transcoderVisibleFiles.length === 0}
+                      checked={
+                        transcoderVisibleFiles.length > 0 &&
+                        transcoderVisibleFiles.every(f => selectedTranscodeFiles.includes(f.file_path))
+                      }
                       onChange={handleToggleTranscodeSelectAll}
                     />
-                    <span>Select All ({selectedTranscodeFiles.length}/{files.length})</span>
+                    <span>Select All ({selectedTranscodeFiles.length}/{transcoderVisibleFiles.length})</span>
                   </label>
                 </div>
                 <div className="transcoder-file-list">
-                  {files.map(file => (
+                  {transcoderVisibleFiles.length === 0 ? (
+                    <div className="text-xs text-muted p-3 text-center">
+                      {nonMp3Only ? 'All scanned files are already MP3!' : 'Scan a folder in the Organizer tab first.'}
+                    </div>
+                  ) : transcoderVisibleFiles.map(file => (
                     <label key={file.file_path}>
                       <input 
                         type="checkbox"
@@ -4140,6 +4265,78 @@ export default function App() {
 
                 return (
                   <div className="flex flex-col gap-4">
+                    {/* API Keys Manager Card */}
+                    <div className="settings-card">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="settings-card-title flex items-center gap-2">
+                          <KeyRound size={15} /> Your API Keys
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-primary text-xs"
+                          style={{ padding: '0.35rem 0.75rem' }}
+                          onClick={handleSaveApiKeys}
+                          disabled={isSavingApiKeys}
+                        >
+                          <Save size={12} /> {isSavingApiKeys ? 'Saving...' : 'Save API Keys'}
+                        </button>
+                      </div>
+                      <p className="text-xs text-secondary">
+                        Add or update your API keys here. Keys are stored locally in your private <code>.env</code> file and applied immediately.
+                      </p>
+                      <div className="flex flex-col gap-2.5">
+                        {apiKeysList.map((item) => {
+                          const isRevealed = Boolean(revealedApiKeys[item.env_var]);
+                          const currentVal = apiKeyDrafts[item.env_var] ?? '';
+                          return (
+                            <div key={item.env_var} className="api-key-row">
+                              <div className="flex items-center justify-between gap-2 mb-1">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-xs font-semibold text-primary">{item.label}</span>
+                                  <span className={`provider-status-pill ${item.configured ? 'ready' : 'missing_key'}`}>
+                                    {item.configured ? 'Configured' : 'Not Set'}
+                                  </span>
+                                </div>
+                                <span className="text-xxs font-mono text-muted">{item.env_var}</span>
+                              </div>
+                              <p className="text-xxs text-muted mb-1.5">{item.description}</p>
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type={isRevealed ? 'text' : 'password'}
+                                  className="detail-input text-xs flex-1 font-mono"
+                                  placeholder={`Enter ${item.env_var}...`}
+                                  value={currentVal}
+                                  onChange={(e) =>
+                                    setApiKeyDrafts((prev) => ({
+                                      ...prev,
+                                      [item.env_var]: e.target.value,
+                                    }))
+                                  }
+                                />
+                                <button
+                                  type="button"
+                                  className="btn-xs"
+                                  onClick={() =>
+                                    setRevealedApiKeys((prev) => ({
+                                      ...prev,
+                                      [item.env_var]: !prev[item.env_var],
+                                    }))
+                                  }
+                                  title={isRevealed ? 'Hide key' : 'Show key'}
+                                >
+                                  {isRevealed ? <EyeOff size={12} /> : <Eye size={12} />}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      {apiKeysEnvPath && (
+                        <div className="text-xxs text-muted font-mono truncate" title={apiKeysEnvPath}>
+                          Stored locally in: {apiKeysEnvPath}
+                        </div>
+                      )}
+                    </div>
                     {/* Live API Readiness Summary */}
                     <div className="settings-summary-bar">
                       <div className="flex items-center gap-2 flex-wrap">

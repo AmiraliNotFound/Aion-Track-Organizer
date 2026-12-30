@@ -18,7 +18,6 @@ if (-not $SkipBackend) {
     try {
         & "$RepoRoot\.venv\Scripts\pyinstaller.exe" --noconfirm "$RepoRoot\Aion-Track-Organizer.spec"
         if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
-        Copy-Item "$RepoRoot\dist\Aion-Track-Organizer.exe" "$RepoRoot\dist\aion-backend.exe" -Force
     } finally { Pop-Location }
 }
 

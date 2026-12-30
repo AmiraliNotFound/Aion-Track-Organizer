@@ -103,7 +103,13 @@ export default function MusicPlayerView({
   const [isSavingNowLyrics, setIsSavingNowLyrics] = useState(false);
   const [fixingTrackPath, setFixingTrackPath] = useState('');
   const [coverBustMap, setCoverBustMap] = useState({});
+  const [selectedPaths, setSelectedPaths] = useState([]);
+  const [isBatchPlayerBusy, setIsBatchPlayerBusy] = useState(false);
   const activeLyricRef = useRef(null);
+
+  useEffect(() => {
+    setSelectedPaths([]);
+  }, [activeCategory, selectedGroup]);
 
   // Persist source dirs
   useEffect(() => {
@@ -707,6 +713,143 @@ export default function MusicPlayerView({
     }
   };
 
+  const toggleSelectTrack = (filePath) => {
+    setSelectedPaths((prev) =>
+      prev.includes(filePath) ? prev.filter((p) => p !== filePath) : [...prev, filePath]
+    );
+  };
+
+  const toggleSelectAllVisible = () => {
+    if (visibleTracks.length === 0) return;
+    const allSelected = visibleTracks.every((t) => selectedPaths.includes(t.file_path));
+    if (allSelected) {
+      setSelectedPaths([]);
+    } else {
+      setSelectedPaths(visibleTracks.map((t) => t.file_path));
+    }
+  };
+
+  const handleBatchFixMetadataSelected = async () => {
+    if (selectedPaths.length === 0 || isBatchPlayerBusy) return;
+    const targets = [...selectedPaths];
+    setIsBatchPlayerBusy(true);
+    showStatus(`Fixing metadata for ${targets.length} selected song(s)...`, 'info', 0);
+
+    if (playingFile && targets.includes(playingFile.file_path) && onStopPlayback) {
+      onStopPlayback();
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    let fixedCount = 0;
+    let skippedCount = 0;
+    let cursor = 0;
+    const CONCURRENCY = 3;
+
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const fp = targets[cursor++];
+        if (!fp) break;
+        try {
+          const res = await fetch(`${apiBase}/resolve-and-embed`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              file_paths: [fp],
+              resolver_mode: 'official',
+              fallback_to_pipeline: false,
+              min_confidence: 50.0,
+              organize: false,
+              fix_metadata: true,
+              fix_cover: true,
+              fix_lyrics: true,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          const r0 = (data.results && data.results[0]) || {};
+          if (res.ok && data.embedded > 0) {
+            fixedCount++;
+            setTracks((prev) =>
+              prev.map((t) =>
+                t.file_path === fp
+                  ? {
+                      ...t,
+                      tags: {
+                        ...(t.tags || {}),
+                        title: r0.title || t.tags?.title,
+                        artist: r0.artist || t.tags?.artist,
+                        album: r0.album || t.tags?.album,
+                        year: r0.year || t.tags?.year,
+                        genre: r0.genre || t.tags?.genre,
+                        has_cover: r0.has_cover ?? t.tags?.has_cover,
+                        lyrics: r0.lyrics || t.tags?.lyrics,
+                        synced_lyrics: r0.synced_lyrics || t.tags?.synced_lyrics,
+                      },
+                    }
+                  : t
+              )
+            );
+            setCoverBustMap((prev) => ({ ...prev, [fp]: Date.now() }));
+          } else {
+            skippedCount++;
+          }
+        } catch {
+          skippedCount++;
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, targets.length) }, () => worker()));
+    setIsBatchPlayerBusy(false);
+    setSelectedPaths([]);
+    if (fixedCount > 0) {
+      showStatus(
+        `Fixed metadata for ${fixedCount} song(s)` + (skippedCount > 0 ? ` (${skippedCount} skipped)` : ''),
+        'success'
+      );
+    } else {
+      showStatus('No confident official matches found for the selected songs.', 'warning');
+    }
+  };
+
+  const handleBatchDeleteSelected = async () => {
+    if (selectedPaths.length === 0 || isBatchPlayerBusy) return;
+    const targets = [...selectedPaths];
+    if (!window.confirm(`Permanently delete ${targets.length} selected song(s) from disk? This cannot be undone.`)) {
+      return;
+    }
+    setIsBatchPlayerBusy(true);
+    try {
+      if (playingFile && targets.includes(playingFile.file_path) && onStopPlayback) {
+        onStopPlayback();
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const res = await fetch(`${apiBase}/delete-files`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_paths: targets }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.deleted_count > 0) {
+        const deletedSet = new Set(targets);
+        setTracks((prev) => prev.filter((t) => !deletedSet.has(t.file_path)));
+        setFavorites((prev) => prev.filter((p) => !deletedSet.has(p)));
+        const updatedPlaylists = playlists.map((pl) => ({
+          ...pl,
+          tracks: pl.tracks.filter((p) => !deletedSet.has(p)),
+        }));
+        persistPlaylists(updatedPlaylists);
+        setSelectedPaths([]);
+        showStatus(`Deleted ${data.deleted_count} song(s) from disk`, 'success');
+      } else {
+        showStatus(data.detail || 'Could not delete selected files', 'error');
+      }
+    } catch {
+      showStatus('Failed to delete selected files', 'error');
+    } finally {
+      setIsBatchPlayerBusy(false);
+    }
+  };
+
   const handlePlayAll = (shuffleStart = false) => {
     if (visibleTracks.length === 0) return;
     if (shuffleStart && !playerShuffle) {
@@ -1061,6 +1204,16 @@ export default function MusicPlayerView({
                 <option value="year">Sort: Year</option>
                 <option value="recent">Sort: Recently Added</option>
               </select>
+              {visibleTracks.length > 0 && (
+                <label className="text-xs flex items-center gap-1.5 cursor-pointer text-secondary" title="Select all visible songs">
+                  <input
+                    type="checkbox"
+                    checked={visibleTracks.length > 0 && visibleTracks.every((t) => selectedPaths.includes(t.file_path))}
+                    onChange={toggleSelectAllVisible}
+                  />
+                  <span>Select All</span>
+                </label>
+              )}
               {!(GROUPED_CATEGORIES.includes(activeCategory) && selectedGroup) && (
                 <>
                   <button type="button" className="btn-primary text-xs" style={{ padding: '0.38rem 0.7rem' }} onClick={() => handlePlayAll(false)} disabled={visibleTracks.length === 0}>
@@ -1072,6 +1225,44 @@ export default function MusicPlayerView({
                 </>
               )}
             </div>
+
+        {/* Multi-Select Batch Action Bar */}
+        {selectedPaths.length > 0 && (
+          <div className="mp-batch-bar">
+            <span className="text-xs font-semibold text-primary">
+              {selectedPaths.length} song(s) selected
+            </span>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                className="btn-primary text-xs"
+                style={{ padding: '0.32rem 0.7rem' }}
+                disabled={isBatchPlayerBusy}
+                onClick={handleBatchFixMetadataSelected}
+              >
+                {isBatchPlayerBusy ? <RefreshCw size={12} className="animate-spin" /> : <Sparkles size={12} />}
+                Fix Metadata Selected
+              </button>
+              <button
+                type="button"
+                className="btn-danger text-xs"
+                style={{ padding: '0.32rem 0.7rem' }}
+                disabled={isBatchPlayerBusy}
+                onClick={handleBatchDeleteSelected}
+              >
+                <Trash2 size={12} /> Delete Selected
+              </button>
+              <button
+                type="button"
+                className="btn-xs"
+                disabled={isBatchPlayerBusy}
+                onClick={() => setSelectedPaths([])}
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Track List */}
         <div className="mp-track-list">
@@ -1092,18 +1283,30 @@ export default function MusicPlayerView({
           ) : (
             visibleTracks.map((track) => {
               const isCurrent = playingFile?.file_path === track.file_path;
+              const isSelected = selectedPaths.includes(track.file_path);
               const isFav = favorites.includes(track.file_path);
               const thumb = coverUrlFor(track);
               const hasSynced = Boolean(track.tags?.synced_lyrics || fetchedLyricsMap[track.file_path]?.synced_lyrics);
               return (
                 <div
                   key={track.file_path}
-                  className={`mp-track-row ${isCurrent ? 'active' : ''}`}
+                  className={`mp-track-row ${isCurrent ? 'active' : ''} ${isSelected ? 'selected' : ''}`}
                   onClick={() => {
                     if (isCurrent) onTogglePlayPause();
                     else onPlayTrack(track, visibleTracks);
                   }}
                 >
+                  <div
+                    className="flex items-center flex-shrink-0"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => toggleSelectTrack(track.file_path)}
+                      aria-label={`Select ${track.tags?.title || track.file_name}`}
+                    />
+                  </div>
                   <div className="mp-track-thumb">
                     {thumb ? (
                       <img src={thumb} alt="" loading="lazy" />
