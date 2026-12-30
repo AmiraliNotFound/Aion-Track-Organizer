@@ -25,6 +25,7 @@ import {
   Globe,
   LocateFixed,
   ChevronDown,
+  FolderInput,
 } from 'lucide-react';
 
 const CATEGORIES = [
@@ -1116,6 +1117,75 @@ export default function MusicPlayerView({
     }
   };
 
+  const handleMoveTracks = (pathsToMove) => {
+    if (!Array.isArray(pathsToMove) || pathsToMove.length === 0 || isBatchPlayerBusy) return;
+    browseForFolder(
+      sourceDirs[0] || defaultSourceDir || '',
+      `Move ${pathsToMove.length} Song(s) To Folder`,
+      async (chosenDir) => {
+        if (!chosenDir) return;
+        setIsBatchPlayerBusy(true);
+        showStatus(`Moving ${pathsToMove.length} song(s) to ${chosenDir}...`, 'info', 0);
+        try {
+          if (playingFile && pathsToMove.includes(playingFile.file_path) && onStopPlayback) {
+            onStopPlayback();
+            await new Promise((r) => setTimeout(r, 150));
+          }
+          const res = await fetch(`${apiBase}/move-files`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              file_paths: pathsToMove,
+              destination_dir: chosenDir,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.moved_count > 0) {
+            const pathMap = new Map((data.moved || []).map((m) => [m.old_path, m.new_path]));
+            const normChosen = chosenDir.replace(/[\\/]+$/, '').toLowerCase();
+            const isInsideSource = sourceDirs.some((d) =>
+              normChosen.startsWith(d.replace(/[\\/]+$/, '').toLowerCase())
+            );
+            const newFolderName = chosenDir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || chosenDir;
+
+            setTracks((prev) =>
+              isInsideSource
+                ? prev.map((t) => {
+                    const np = pathMap.get(t.file_path);
+                    if (!np) return t;
+                    return {
+                      ...t,
+                      file_path: np,
+                      file_name: np.split(/[\\/]/).pop() || t.file_name,
+                      folder: newFolderName,
+                    };
+                  })
+                : prev.filter((t) => !pathMap.has(t.file_path))
+            );
+            setFavorites((prev) => prev.map((p) => pathMap.get(p) || p));
+            const updatedPlaylists = playlists.map((pl) => ({
+              ...pl,
+              tracks: pl.tracks.map((p) => pathMap.get(p) || p),
+            }));
+            persistPlaylists(updatedPlaylists);
+            setSelectedPaths((prev) => prev.filter((p) => !pathMap.has(p)));
+            showStatus(
+              `Moved ${data.moved_count} song(s) to ${chosenDir}` +
+                (data.failed?.length ? ` (${data.failed.length} failed)` : ''),
+              data.failed?.length ? 'warning' : 'success'
+            );
+          } else {
+            showStatus(data.detail || data.failed?.[0]?.error || 'Could not move song(s)', 'error');
+          }
+        } catch {
+          showStatus('Failed to move song(s)', 'error');
+        } finally {
+          setIsBatchPlayerBusy(false);
+        }
+      }
+    );
+  };
+
   const handleBatchDeleteSelected = async () => {
     if (selectedPaths.length === 0 || isBatchPlayerBusy) return;
     const targets = [...selectedPaths];
@@ -1871,6 +1941,15 @@ export default function MusicPlayerView({
               </button>
               <button
                 type="button"
+                className="btn-secondary text-xs"
+                style={{ padding: '0.32rem 0.7rem' }}
+                disabled={isBatchPlayerBusy}
+                onClick={() => handleMoveTracks(selectedPaths)}
+              >
+                <FolderInput size={12} /> Move Selected
+              </button>
+              <button
+                type="button"
                 className="btn-danger text-xs"
                 style={{ padding: '0.32rem 0.7rem' }}
                 disabled={isBatchPlayerBusy}
@@ -2031,6 +2110,15 @@ export default function MusicPlayerView({
                       ) : (
                         <Sparkles size={13} />
                       )}
+                    </button>
+                    <button
+                      type="button"
+                      className="mp-icon-btn"
+                      disabled={isBatchPlayerBusy}
+                      onClick={() => handleMoveTracks([track.file_path])}
+                      title={`Move "${track.file_name}" to another folder`}
+                    >
+                      <FolderInput size={13} />
                     </button>
                     <button
                       type="button"

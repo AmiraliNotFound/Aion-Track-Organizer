@@ -1592,6 +1592,70 @@ def delete_files_endpoint(req: DeleteFilesRequest):
     }
 
 
+class MoveFilesRequest(BaseModel):
+    file_paths: list[str]
+    destination_dir: str
+
+
+@app.post("/api/move-files")
+def move_files_endpoint(req: MoveFilesRequest):
+    """
+    Moves one or more local audio files (plus any matching .lrc sidecar) into destination_dir.
+    Avoids overwriting existing files by reporting a conflict or skipping same-folder moves.
+    """
+    dest_dir = os.path.abspath((req.destination_dir or "").strip())
+    if not dest_dir:
+        raise HTTPException(status_code=400, detail="Destination directory is required")
+    os.makedirs(dest_dir, exist_ok=True)
+
+    moved = []
+    failed = []
+
+    for raw_path in req.file_paths:
+        abs_path = os.path.abspath(raw_path)
+        ext = os.path.splitext(abs_path)[1].lower()
+        if ext not in _AUDIO_EXTENSIONS:
+            failed.append({"file_path": raw_path, "error": "Unsupported audio file type"})
+            continue
+        if not os.path.isfile(abs_path):
+            failed.append({"file_path": raw_path, "error": "File does not exist"})
+            continue
+
+        file_name = os.path.basename(abs_path)
+        target_path = os.path.join(dest_dir, file_name)
+        if os.path.normcase(abs_path) == os.path.normcase(target_path):
+            moved.append({"old_path": abs_path, "new_path": target_path, "unchanged": True})
+            continue
+
+        if os.path.exists(target_path):
+            stem, fext = os.path.splitext(file_name)
+            idx = 2
+            while os.path.exists(os.path.join(dest_dir, f"{stem} ({idx}){fext}")):
+                idx += 1
+            target_path = os.path.join(dest_dir, f"{stem} ({idx}){fext}")
+
+        try:
+            shutil.move(abs_path, target_path)
+            old_lrc = os.path.splitext(abs_path)[0] + ".lrc"
+            if os.path.isfile(old_lrc):
+                new_lrc = os.path.splitext(target_path)[0] + ".lrc"
+                try:
+                    shutil.move(old_lrc, new_lrc)
+                except Exception:
+                    pass
+            moved.append({"old_path": abs_path, "new_path": target_path})
+        except Exception as e:
+            failed.append({"file_path": raw_path, "error": str(e)})
+
+    return {
+        "success": len(moved) > 0 or len(failed) == 0,
+        "moved": moved,
+        "moved_count": len(moved),
+        "failed": failed,
+        "destination_dir": dest_dir,
+    }
+
+
 def _file_sha256(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:

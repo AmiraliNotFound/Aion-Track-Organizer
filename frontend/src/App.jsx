@@ -42,7 +42,8 @@ import {
   KeyRound,
   Eye,
   EyeOff,
-  LocateFixed
+  LocateFixed,
+  FolderInput
 } from 'lucide-react';
 import MusicPlayerView from './MusicPlayerView';
 
@@ -1943,6 +1944,59 @@ export default function App() {
   // Direct File Deletion & Duplicate Detection State
   const [deleteConfirmState, setDeleteConfirmState] = useState({ open: false, files: [], title: '', message: '' });
   const [isDeleting, setIsDeleting] = useState(false);
+  const [isMovingFiles, setIsMovingFiles] = useState(false);
+
+  const handleMoveOrganizerFiles = (pathsToMove) => {
+    if (!Array.isArray(pathsToMove) || pathsToMove.length === 0 || isMovingFiles) return;
+    browseForFolder(
+      scanPath || defaultLibraryDraft || '',
+      `Move ${pathsToMove.length} Track(s) To Folder`,
+      async (chosenDir) => {
+        if (!chosenDir) return;
+        setIsMovingFiles(true);
+        showStatus(`Moving ${pathsToMove.length} track(s) to ${chosenDir}...`, 'info', 0);
+        try {
+          if (playingFile && pathsToMove.includes(playingFile.file_path)) {
+            stopAudioPlayer();
+            await new Promise((r) => setTimeout(r, 150));
+          }
+          const res = await fetch(`${API_BASE}/move-files`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              file_paths: pathsToMove,
+              destination_dir: chosenDir,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.moved_count > 0) {
+            const movedOldSet = new Set((data.moved || []).map((m) => m.old_path));
+            setSelectedOrganizerFiles((prev) => prev.filter((p) => !movedOldSet.has(p)));
+            if (selectedFile && movedOldSet.has(selectedFile.file_path)) {
+              setSelectedFile(null);
+              setEditedMeta(null);
+              setEditedFileStem('');
+              setShowDiffModal(false);
+            }
+            showStatus(
+              `Moved ${data.moved_count} track(s) to ${chosenDir}` +
+                (data.failed?.length ? ` (${data.failed.length} failed)` : ''),
+              data.failed?.length ? 'warning' : 'success'
+            );
+            if (scanPath) {
+              await performScan(scanPath);
+            }
+          } else {
+            showStatus(data.detail || data.failed?.[0]?.error || 'Failed to move track(s)', 'error');
+          }
+        } catch {
+          showStatus('Network error while moving track(s)', 'error');
+        } finally {
+          setIsMovingFiles(false);
+        }
+      }
+    );
+  };
   const [isCleaningLinks, setIsCleaningLinks] = useState(false);
   const [duplicateGroups, setDuplicateGroups] = useState([]);
   const [duplicateCount, setDuplicateCount] = useState(0);
@@ -2772,6 +2826,15 @@ export default function App() {
                     Clear Selection
                   </button>
                   <button 
+                    className="btn-secondary text-xs" 
+                    style={{ padding: '0.4rem 0.8rem' }}
+                    disabled={batchState !== 'idle' || isMovingFiles}
+                    onClick={() => handleMoveOrganizerFiles(selectedOrganizerFiles)}
+                    title="Move all selected audio files to another folder"
+                  >
+                    <FolderInput size={12} /> {isMovingFiles ? 'Moving...' : 'Move Selected'}
+                  </button>
+                  <button 
                     className="btn-danger text-xs" 
                     style={{ padding: '0.4rem 0.8rem' }}
                     disabled={batchState !== 'idle' || isDeleting}
@@ -3007,6 +3070,15 @@ export default function App() {
                           {identifyingPaths[file.file_path] ? <RefreshCw size={13} className="animate-spin" /> : <Sparkles size={13} />}
                         </button>
                       )}
+                      <button
+                        className="btn-secondary btn-icon-match"
+                        disabled={isMovingFiles}
+                        onClick={() => handleMoveOrganizerFiles([file.file_path])}
+                        title={`Move "${file.file_name}" to another folder`}
+                        aria-label={`Move ${file.file_name}`}
+                      >
+                        <FolderInput size={12} />
+                      </button>
                       <button
                         className="btn-icon-danger"
                         disabled={isDeleting}
